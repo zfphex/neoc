@@ -16,8 +16,8 @@ use neoc::inspect::{
 };
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_coff_object, emit_elf_object,
-    emit_elf_with_symbols, emit_macho_64, emit_macho_object, emit_pe_64, emit_stub_bundle,
-    emit_symbol_map, emit_uefi_pe,
+    emit_elf_with_symbols, emit_macho_64, emit_macho_64_with_runtime_and_rpaths,
+    emit_macho_object, emit_pe_64, emit_stub_bundle, emit_symbol_map, emit_uefi_pe,
     jit::{CtrlcGuard, JitMemory, SamplerGuard, SamplerMode, ctrlc_requested},
     link_macho_static, patch_pe_subsystem, StubSym,
 };
@@ -1479,6 +1479,9 @@ fn main() {
                     (obj.len() as u64, "object")
                 }
                 BuildFmt::MachO => {
+                    let explicit_static = runtime_lib_override
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with(".a"));
                     if prog.linked.imports.is_empty()
                         && runtime_lib_override.is_none()
                         && load_libs.is_empty()
@@ -1495,11 +1498,59 @@ fn main() {
                             let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
                         }
                         (bin.len() as u64, "direct")
-                    } else {
-                        let rt_staticlib = runtime_lib_override
+                    } else if !explicit_static {
+                        let rt_dylib = runtime_lib_override
+                            .as_deref()
                             .map(std::path::PathBuf::from)
                             .or_else(|| {
                                 env::current_exe().ok().and_then(|exe| {
+                                    let dir = exe.parent()?;
+                                    let cand = dir.join("libneort.dylib");
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
+                                    let parent_cand = dir.parent()?.join("libneort.dylib");
+                                    if parent_cand.is_file() {
+                                        return Some(parent_cand);
+                                    }
+                                    None
+                                })
+                            });
+                        if let Some(dylib_path) = rt_dylib {
+                            let fname = dylib_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("libneort.dylib");
+                            let rt_load = format!("@rpath/{fname}");
+                            let rt_dir_str = dylib_path
+                                .parent()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let rpaths: Vec<&str> = if rt_dir_str.is_empty() {
+                                vec!["@executable_path"]
+                            } else {
+                                vec!["@executable_path", rt_dir_str.as_str()]
+                            };
+                            let bin = emit_macho_64_with_runtime_and_rpaths(
+                                &prog.linked,
+                                Some(&rt_load),
+                                &rpaths,
+                                &load_libs,
+                            );
+                            fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                                eprintln!("error writing `{out_file}`: {e}");
+                                process::exit(1);
+                            });
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
+                            }
+                            (bin.len() as u64, "direct")
+                        } else {
+                            let rt_staticlib = env::current_exe()
+                                .ok()
+                                .and_then(|exe| {
                                     let dir = exe.parent()?;
                                     let cand = dir.join("libneort.a");
                                     if cand.is_file() {
@@ -1511,13 +1562,26 @@ fn main() {
                                     }
                                     None
                                 })
-                            })
-                            .unwrap_or_else(|| {
-                                eprintln!(
-                                    "error: could not locate `libneort.a` next to `neoc` (build with `cargo build` or pass `--runtime-lib=PATH`)"
-                                );
+                                .unwrap_or_else(|| {
+                                    eprintln!(
+                                        "error: could not locate `libneort.dylib` or `libneort.a` next to `neoc` (build with `cargo build` or pass `--runtime-lib=PATH`)"
+                                    );
+                                    process::exit(1);
+                                });
+                            if let Err(e) = link_macho_static(
+                                &prog.linked,
+                                &rt_staticlib,
+                                Path::new(&out_file),
+                                &load_libs,
+                            ) {
+                                eprintln!("error: {e}");
                                 process::exit(1);
-                            });
+                            }
+                            let total_bytes = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+                            (total_bytes, "static")
+                        }
+                    } else {
+                        let rt_staticlib = PathBuf::from(runtime_lib_override.unwrap());
                         if let Err(e) = link_macho_static(
                             &prog.linked,
                             &rt_staticlib,

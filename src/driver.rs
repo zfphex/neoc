@@ -324,6 +324,7 @@ fn run_inline_and_codegen(
     used_fns: &[AtomicBool],
     inline_rodata: &mut Vec<Vec<u8>>,
     timings: &mut CompileTimings,
+    mut defer_drop_items: Vec<TopItem>,
 ) -> Vec<WorkerCodegenOut> {
     // Pre-intern canonical file-name C strings at DataId(0..=file_names.len()) so every
     // worker and inlined callee shares identical trap_locs IDs deterministically.
@@ -477,10 +478,18 @@ fn run_inline_and_codegen(
             for w in 1..workers {
                 let mut scratch = scratches.pop().unwrap();
                 let chunk = chunks_in.pop().unwrap();
+                let drop_items = if w == 1 {
+                    std::mem::take(&mut defer_drop_items)
+                } else {
+                    Vec::new()
+                };
                 handles.push(
                     std::thread::Builder::new()
                         .stack_size(4 * 1024 * 1024)
                         .spawn_scoped(s, move || {
+                            if !drop_items.is_empty() {
+                                drop(drop_items);
+                            }
                             let mut local_interner = LocalInterner::new(&index.interner);
                             let res = run_codegen_worker(
                                 w,
@@ -568,6 +577,11 @@ fn run_inline_and_codegen(
             let mut scratch = scratches.pop().unwrap();
             let chunk = chunks_in.pop().unwrap();
             let tx_w = tx.clone();
+            let drop_items = if w == 1 {
+                std::mem::take(&mut defer_drop_items)
+            } else {
+                Vec::new()
+            };
             handles.push(s.spawn(move || {
                 let mut local_interner = LocalInterner::new(&index.interner);
                 let start = (w * inline_chunk_size).min(inline_fns_ref.len());
@@ -585,6 +599,9 @@ fn run_inline_and_codegen(
                     )
                 }));
                 let _ = tx_w.send((w, res));
+                if !drop_items.is_empty() {
+                    drop(drop_items);
+                }
                 {
                     let mut ready = ready_gate_ref.0.lock().unwrap();
                     while !*ready {
@@ -1069,19 +1086,19 @@ struct WorkerCodegenOut {
     sub: [Duration; 6],
 }
 
-static SCRATCH_CACHE: Mutex<Vec<WorkerScratch>> = Mutex::new(Vec::new());
+static SCRATCH_CACHE: Mutex<Vec<Box<WorkerScratch>>> = Mutex::new(Vec::new());
 static CHUNK_CACHE: Mutex<Vec<WorkerCodeChunk>> = Mutex::new(Vec::new());
 
-fn take_scratches(n: usize) -> Vec<WorkerScratch> {
+fn take_scratches(n: usize) -> Vec<Box<WorkerScratch>> {
     let mut cache = SCRATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        out.push(cache.pop().unwrap_or_else(WorkerScratch::new));
+        out.push(cache.pop().unwrap_or_else(|| Box::new(WorkerScratch::new())));
     }
     out
 }
 
-fn return_scratches(items: Vec<WorkerScratch>) {
+fn return_scratches(items: Vec<Box<WorkerScratch>>) {
     let cap = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -1196,7 +1213,7 @@ fn compile_source_multi(
     }
 
     let index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
-    compile_files_core(sources, index, &items, opts, timings, diags, keep_ir)
+    compile_files_core(sources, index, items, opts, timings, diags, keep_ir)
 }
 
 /// Compiles a Neolang source string. Automatically engages parallel Pass 1 &
@@ -1470,17 +1487,9 @@ fn compile_borrowed_core(
     index.set_target_arch(opts.target);
     index.file_names.push(name.to_string());
     if src.len() <= 8 * 1024 * 1024 {
-        let mut starts = vec![0u32];
-        let bytes = src.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            let nl = crate::lexer::find_newline(bytes, pos);
-            if nl < bytes.len() {
-                starts.push((nl + 1) as u32);
-            }
-            pos = nl + 1;
-        }
-        index.file_line_starts.push(starts);
+        index
+            .file_line_starts
+            .push(std::sync::Arc::new(crate::span::compute_line_starts(src.as_bytes())));
     }
     index.register_items(src, &all_items, &mut diags);
     drop(all_items);
@@ -1512,6 +1521,7 @@ fn compile_borrowed_core(
         &used_fns,
         &mut inline_rodata,
         &mut timings,
+        Vec::new(),
     );
 
     let t_cg_merge = Instant::now();
@@ -1985,7 +1995,7 @@ pub fn compile_package(
     index.set_target_arch(opts.target);
     index.configure_packages(file_pkgs, &file_imports);
     index.std_files = file_is_std;
-    let (prog, _) = compile_files_core(sources, index, &all_items, opts, timings, diags, false)?;
+    let (prog, _) = compile_files_core(sources, index, all_items, opts, timings, diags, false)?;
     Ok(prog)
 }
 
@@ -2712,7 +2722,7 @@ fn run_codegen_worker(
 fn compile_files_core(
     sources: SourceMap,
     mut index: ProgramIndex,
-    all_items: &[TopItem],
+    all_items: Vec<TopItem>,
     opts: CompileOptions,
     mut timings: CompileTimings,
     mut diags: DiagBag,
@@ -2726,14 +2736,14 @@ fn compile_files_core(
     index.file_line_starts = sources
         .files()
         .iter()
-        .map(|f| f.line_starts().to_vec())
+        .map(|f| f.line_starts_arc())
         .collect();
     if index.std_files.len() < sources.files().len() {
         index.std_files.resize(sources.files().len(), false);
     }
     timings.source_map += t_sm.elapsed();
     let t_sema = Instant::now();
-    index.register_items_multi(&file_srcs, all_items, &mut diags);
+    index.register_items_multi(&file_srcs, &all_items, &mut diags);
     if !diags.has_errors() && index.has_gpu_fns {
         crate::gpu_msl::compile_all_gpu_shaders_multi(&mut index, &file_srcs, &mut diags);
     }
@@ -2768,6 +2778,7 @@ fn compile_files_core(
         &used_fns,
         &mut inline_rodata,
         &mut timings,
+        all_items,
     );
     let t_cg_merge = Instant::now();
 
@@ -3281,223 +3292,362 @@ pub fn compile_file(
     modules.push(entry_sf);
     file_is_std.push(false);
 
-    let max_io_threads = std::thread::available_parallelism()
+    let avail = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(6);
+        .unwrap_or(4);
+    let pool_workers = avail.clamp(1, 8);
 
-    while !wave.is_empty() {
-        let loaded: Vec<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)> =
-            if wave.len() < 4 || max_io_threads <= 1 {
-                wave.into_iter()
-                    .map(|(p, is_std)| {
-                        let res = std::fs::read_to_string(&p).map(|text| {
-                            crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
-                        });
-                        (p, is_std, res)
-                    })
-                    .collect()
-            } else {
-                let n_threads = max_io_threads.min(wave.len());
-                let chunk_size = wave.len().div_ceil(n_threads);
-                let mut results: Vec<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)> =
-                    Vec::with_capacity(wave.len());
-                std::thread::scope(|s| {
-                    let mut chunks = wave.chunks(chunk_size);
-                    let first_chunk = chunks.next().unwrap_or(&[]);
-                    let handles: Vec<_> = chunks
-                        .map(|ch| {
-                            std::thread::Builder::new()
-                                .stack_size(2 * 1024 * 1024)
-                                .spawn_scoped(s, move || {
-                                    let mut out = Vec::with_capacity(ch.len());
-                                    for (p, is_std) in ch {
-                                        let res = std::fs::read_to_string(p).map(|text| {
-                                            crate::span::SourceFile::new(
-                                                FileId(0),
-                                                p.display().to_string(),
-                                                text,
-                                            )
-                                        });
-                                        out.push((p.clone(), *is_std, res));
-                                    }
-                                    out
-                                })
-                                .unwrap()
-                        })
-                        .collect();
-                    for (p, is_std) in first_chunk {
-                        let res = std::fs::read_to_string(p).map(|text| {
-                            crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
-                        });
-                        results.push((p.clone(), *is_std, res));
-                    }
-                    for h in handles {
-                        results.extend(h.join().unwrap());
-                    }
-                });
-                results
-            };
-
-        let mut next_wave: Vec<(PathBuf, bool)> = Vec::new();
-        for (p, is_std, res) in loaded {
-            match res {
-                Ok(sf) => {
-                    collect_imports(
-                        &p,
-                        is_std,
-                        &sf,
-                        &base_dir,
-                        &mut std_dirs,
-                        &mut dir_cache,
-                        &mut visited,
-                        &mut seen_imports,
-                        &mut next_wave,
-                    );
-                    modules.push(sf);
-                    file_is_std.push(is_std);
-                }
-                Err(_) => {
-                    diags.error(
-                        Span::DUMMY,
-                        "items.use.package",
-                        format!("cannot read `{}`", p.display()),
-                    );
-                }
+    fn scan_task_worker(
+        files: &[crate::span::SourceFile],
+        tasks: &[(u32, usize, usize)],
+        next: &AtomicUsize,
+    ) -> (Vec<TopItem>, Interner, DiagBag) {
+        let mut local_int = Interner::with_capacity(512);
+        let mut local_diags = DiagBag::new();
+        let mut items = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= tasks.len() {
+                break;
             }
-        }
-        wave = next_wave;
-    }
-
-    let io_load = t_io.elapsed();
-    if diags.has_errors() {
-        return Err(CompileError::new(SourceMap::new(), diags));
-    }
-
-    let mut timings = CompileTimings {
-        io_load,
-        ..CompileTimings::default()
-    };
-    // Multi-file flat compilation with exact per-file SourceMap spans.
-    let t_sm = Instant::now();
-    let sources = SourceMap::from_files(modules);
-    timings.source_map = t_sm.elapsed();
-    let num_files = sources.files().len();
-    let total_bytes: usize = sources.files().iter().map(|f| f.text.len()).sum();
-
-    let t_p1 = Instant::now();
-    let (interner, all_items) = if num_files < 4 || total_bytes < 64 * 1024 {
-        let mut interner = Interner::with_capacity(512);
-        let mut all_items: Vec<TopItem> = Vec::new();
-        for (i, sf) in sources.files().iter().enumerate() {
-            let items = scan_top_level(
+            let (fi, cs, ce) = tasks[idx];
+            let sf = &files[fi as usize];
+            let f_items = scan_top_level(
                 sf.text.as_str(),
-                0,
-                sf.text.len(),
-                FileId(i as u32),
-                &mut interner,
-                &mut diags,
+                cs,
+                ce,
+                FileId(fi),
+                &mut local_int,
+                &mut local_diags,
             );
-            all_items.extend(items);
+            items.extend(f_items);
         }
-        timings.pass1_scan = t_p1.elapsed();
-        (interner, all_items)
+        (items, local_int, local_diags)
+    }
+
+    enum LoadScanJob {
+        Idle,
+        LoadWave(std::sync::Arc<[(PathBuf, bool)]>),
+        Scan,
+        Shutdown,
+    }
+
+    let phase_gate: (Mutex<(u64, LoadScanJob)>, std::sync::Condvar) =
+        (Mutex::new((0, LoadScanJob::Idle)), std::sync::Condvar::new());
+    let done_gate: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+    let wave_next = AtomicUsize::new(0);
+    let wave_out: Mutex<Vec<Vec<(usize, PathBuf, bool, std::io::Result<crate::span::SourceFile>)>>> =
+        Mutex::new(Vec::new());
+    let sources_slot: std::sync::OnceLock<SourceMap> = std::sync::OnceLock::new();
+    let scan_tasks_slot: std::sync::OnceLock<Vec<(u32, usize, usize)>> = std::sync::OnceLock::new();
+    let scan_next = AtomicUsize::new(0);
+    let scan_out: Mutex<Vec<(Vec<TopItem>, Interner, DiagBag)>> = Mutex::new(Vec::new());
+
+    let n_bg = if pool_workers > 1 && wave.len() >= 4 {
+        pool_workers - 1
     } else {
-        let files = sources.files();
-        let avail = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let workers = (total_bytes / (256 * 1024)).clamp(2, avail.min(num_files));
-        // Build byte-balanced largest-first work list, splitting oversized files (>256 KB)
-        // at top-level boundaries so one huge file never stalls Pass 1.
-        let mut tasks: Vec<(u32, usize, usize)> = Vec::with_capacity(num_files + 8);
-        for (i, sf) in files.iter().enumerate() {
-            let len = sf.text.len();
-            if len > 256 * 1024 {
-                let n_parts = (len / (160 * 1024)).clamp(2, workers);
-                for (cs, ce) in split_top_level_chunks(sf.text.as_bytes(), n_parts) {
-                    if cs < ce {
-                        tasks.push((i as u32, cs, ce));
+        0
+    };
+
+    let (timings, interner, all_items) = std::thread::scope(|s| {
+        let phase_gate_ref = &phase_gate;
+        let done_gate_ref = &done_gate;
+        let wave_next_ref = &wave_next;
+        let wave_out_ref = &wave_out;
+        let sources_ref = &sources_slot;
+        let scan_tasks_ref = &scan_tasks_slot;
+        let scan_next_ref = &scan_next;
+        let scan_out_ref = &scan_out;
+
+        for _ in 0..n_bg {
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn_scoped(s, move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let job_wave: Option<std::sync::Arc<[(PathBuf, bool)]>>;
+                        let is_scan: bool;
+                        {
+                            let mut guard = phase_gate_ref.0.lock().unwrap();
+                            while guard.0 == seen_epoch {
+                                guard = phase_gate_ref.1.wait(guard).unwrap();
+                            }
+                            seen_epoch = guard.0;
+                            match &guard.1 {
+                                LoadScanJob::Shutdown => break,
+                                LoadScanJob::LoadWave(w) => {
+                                    job_wave = Some(std::sync::Arc::clone(w));
+                                    is_scan = false;
+                                }
+                                LoadScanJob::Scan => {
+                                    job_wave = None;
+                                    is_scan = true;
+                                }
+                                LoadScanJob::Idle => continue,
+                            }
+                        }
+                        if let Some(w) = job_wave {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = wave_next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= w.len() {
+                                    break;
+                                }
+                                let (p, is_std) = &w[idx];
+                                let res = std::fs::read_to_string(p).map(|text| {
+                                    crate::span::SourceFile::new(
+                                        FileId(0),
+                                        p.display().to_string(),
+                                        text,
+                                    )
+                                });
+                                local.push((idx, p.clone(), *is_std, res));
+                            }
+                            if !local.is_empty() {
+                                wave_out_ref.lock().unwrap().push(local);
+                            }
+                        } else if is_scan {
+                            let files = sources_ref.get().unwrap().files();
+                            let tasks = scan_tasks_ref.get().unwrap().as_slice();
+                            let res = scan_task_worker(files, tasks, scan_next_ref);
+                            scan_out_ref.lock().unwrap().push(res);
+                        }
+                        let mut d = done_gate_ref.0.lock().unwrap();
+                        *d += 1;
+                        if *d == n_bg {
+                            done_gate_ref.1.notify_one();
+                        }
+                    }
+                })
+                .unwrap();
+        }
+
+        let mut cur_epoch = 0u64;
+        let dispatch_and_wait = |job: LoadScanJob,
+                                 cur_epoch: &mut u64,
+                                 main_work: &mut dyn FnMut()| {
+            if n_bg == 0 {
+                main_work();
+                return;
+            }
+            *done_gate_ref.0.lock().unwrap() = 0;
+            {
+                let mut g = phase_gate_ref.0.lock().unwrap();
+                *cur_epoch += 1;
+                g.0 = *cur_epoch;
+                g.1 = job;
+                phase_gate_ref.1.notify_all();
+            }
+            main_work();
+            let mut d = done_gate_ref.0.lock().unwrap();
+            while *d < n_bg {
+                d = done_gate_ref.1.wait(d).unwrap();
+            }
+        };
+
+        while !wave.is_empty() {
+            let loaded: Vec<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)> =
+                if wave.len() < 4 || n_bg == 0 {
+                    wave.into_iter()
+                        .map(|(p, is_std)| {
+                            let res = std::fs::read_to_string(&p).map(|text| {
+                                crate::span::SourceFile::new(
+                                    FileId(0),
+                                    p.display().to_string(),
+                                    text,
+                                )
+                            });
+                            (p, is_std, res)
+                        })
+                        .collect()
+                } else {
+                    let wave_len = wave.len();
+                    let wave_arc: std::sync::Arc<[(PathBuf, bool)]> = wave.into();
+                    let wave_main = std::sync::Arc::clone(&wave_arc);
+                    wave_next_ref.store(0, Ordering::Relaxed);
+                    wave_out_ref.lock().unwrap().clear();
+                    let mut main_local = Vec::new();
+                    dispatch_and_wait(
+                        LoadScanJob::LoadWave(wave_arc),
+                        &mut cur_epoch,
+                        &mut || {
+                            loop {
+                                let idx = wave_next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= wave_main.len() {
+                                    break;
+                                }
+                                let (p, is_std) = &wave_main[idx];
+                                let res = std::fs::read_to_string(p).map(|text| {
+                                    crate::span::SourceFile::new(
+                                        FileId(0),
+                                        p.display().to_string(),
+                                        text,
+                                    )
+                                });
+                                main_local.push((idx, p.clone(), *is_std, res));
+                            }
+                        },
+                    );
+                    let mut ordered: Vec<
+                        Option<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)>,
+                    > = (0..wave_len).map(|_| None).collect();
+                    for (idx, p, is_std, res) in main_local {
+                        ordered[idx] = Some((p, is_std, res));
+                    }
+                    for batch in wave_out_ref.lock().unwrap().drain(..) {
+                        for (idx, p, is_std, res) in batch {
+                            ordered[idx] = Some((p, is_std, res));
+                        }
+                    }
+                    ordered.into_iter().flatten().collect()
+                };
+
+            let mut next_wave: Vec<(PathBuf, bool)> = Vec::new();
+            for (p, is_std, res) in loaded {
+                match res {
+                    Ok(sf) => {
+                        collect_imports(
+                            &p,
+                            is_std,
+                            &sf,
+                            &base_dir,
+                            &mut std_dirs,
+                            &mut dir_cache,
+                            &mut visited,
+                            &mut seen_imports,
+                            &mut next_wave,
+                        );
+                        modules.push(sf);
+                        file_is_std.push(is_std);
+                    }
+                    Err(_) => {
+                        diags.error(
+                            Span::DUMMY,
+                            "items.use.package",
+                            format!("cannot read `{}`", p.display()),
+                        );
                     }
                 }
-            } else {
-                tasks.push((i as u32, 0, len));
             }
+            wave = next_wave;
         }
-        tasks.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
-        let tasks_ref = tasks.as_slice();
-        let next_task = AtomicUsize::new(0);
-        let next_task_ref = &next_task;
 
-        fn scan_task_worker(
-            files: &[crate::span::SourceFile],
-            tasks: &[(u32, usize, usize)],
-            next: &AtomicUsize,
-        ) -> (Vec<TopItem>, Interner, DiagBag) {
-            let mut local_int = Interner::with_capacity(512);
-            let mut local_diags = DiagBag::new();
-            let mut items = Vec::new();
-            loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= tasks.len() {
-                    break;
-                }
-                let (fi, cs, ce) = tasks[idx];
-                let sf = &files[fi as usize];
-                let f_items = scan_top_level(
+        let io_load = t_io.elapsed();
+        let mut timings = CompileTimings {
+            io_load,
+            ..CompileTimings::default()
+        };
+        if diags.has_errors() {
+            if n_bg > 0 {
+                let mut g = phase_gate_ref.0.lock().unwrap();
+                cur_epoch += 1;
+                g.0 = cur_epoch;
+                g.1 = LoadScanJob::Shutdown;
+                phase_gate_ref.1.notify_all();
+            }
+            return (timings, Interner::new(), Vec::new());
+        }
+
+        // Multi-file flat compilation with exact per-file SourceMap spans.
+        let t_sm = Instant::now();
+        let _ = sources_ref.set(SourceMap::from_files(modules));
+        timings.source_map = t_sm.elapsed();
+        let files = sources_ref.get().unwrap().files();
+        let num_files = files.len();
+        let total_bytes: usize = files.iter().map(|f| f.text.len()).sum();
+
+        let t_p1 = Instant::now();
+        let (interner, all_items) = if num_files < 4 || total_bytes < 64 * 1024 || n_bg == 0 {
+            if n_bg > 0 {
+                let mut g = phase_gate_ref.0.lock().unwrap();
+                cur_epoch += 1;
+                g.0 = cur_epoch;
+                g.1 = LoadScanJob::Shutdown;
+                phase_gate_ref.1.notify_all();
+            }
+            let mut interner = Interner::with_capacity(512);
+            let mut all_items: Vec<TopItem> = Vec::new();
+            for (i, sf) in files.iter().enumerate() {
+                let items = scan_top_level(
                     sf.text.as_str(),
-                    cs,
-                    ce,
-                    FileId(fi),
-                    &mut local_int,
-                    &mut local_diags,
+                    0,
+                    sf.text.len(),
+                    FileId(i as u32),
+                    &mut interner,
+                    &mut diags,
                 );
-                items.extend(f_items);
+                all_items.extend(items);
             }
-            (items, local_int, local_diags)
-        }
+            timings.pass1_scan = t_p1.elapsed();
+            (interner, all_items)
+        } else {
+            let workers = (total_bytes / (256 * 1024)).clamp(2, avail.min(num_files));
+            let mut tasks: Vec<(u32, usize, usize)> = Vec::with_capacity(num_files + 8);
+            for (i, sf) in files.iter().enumerate() {
+                let len = sf.text.len();
+                if len > 256 * 1024 {
+                    let n_parts = (len / (160 * 1024)).clamp(2, workers);
+                    for (cs, ce) in split_top_level_chunks(sf.text.as_bytes(), n_parts) {
+                        if cs < ce {
+                            tasks.push((i as u32, cs, ce));
+                        }
+                    }
+                } else {
+                    tasks.push((i as u32, 0, len));
+                }
+            }
+            tasks.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+            let _ = scan_tasks_ref.set(tasks);
+            scan_next_ref.store(0, Ordering::Relaxed);
+            let mut main_res: Option<(Vec<TopItem>, Interner, DiagBag)> = None;
+            dispatch_and_wait(LoadScanJob::Scan, &mut cur_epoch, &mut || {
+                main_res = Some(scan_task_worker(
+                    files,
+                    scan_tasks_ref.get().unwrap().as_slice(),
+                    scan_next_ref,
+                ));
+            });
+            // Shut down worker threads now so thread teardown overlaps with `p1merge`.
+            {
+                let mut g = phase_gate_ref.0.lock().unwrap();
+                cur_epoch += 1;
+                g.0 = cur_epoch;
+                g.1 = LoadScanJob::Shutdown;
+                phase_gate_ref.1.notify_all();
+            }
+            timings.pass1_scan = t_p1.elapsed();
+            let t_p1_merge = Instant::now();
+            let (items0, mut master_int, diags0) = main_res.unwrap();
+            let rest: Vec<_> = scan_out_ref.lock().unwrap().drain(..).collect();
+            diags.extend(diags0);
+            let extra: usize = rest.iter().map(|(it, _, _)| it.len()).sum();
+            let mut all_items = items0;
+            all_items.reserve(extra);
+            for (mut items, local_int, local_diags) in rest {
+                diags.extend(local_diags);
+                let remap = master_int.merge_from(&local_int);
+                for item in &mut items {
+                    remap_top_item(item, &remap);
+                }
+                all_items.extend(items);
+            }
+            timings.pass1_merge = t_p1_merge.elapsed();
+            (master_int, all_items)
+        };
+        (timings, interner, all_items)
+    });
 
-        let (items0, mut master_int, diags0, rest) = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers - 1);
-            for _ in 1..workers {
-                handles.push(
-                    std::thread::Builder::new()
-                        .stack_size(2 * 1024 * 1024)
-                        .spawn_scoped(s, move || scan_task_worker(files, tasks_ref, next_task_ref))
-                        .unwrap(),
-                );
-            }
-            let (items0, int0, d0) = scan_task_worker(files, tasks_ref, next_task_ref);
-            let mut rest = Vec::with_capacity(handles.len());
-            for h in handles {
-                rest.push(h.join().unwrap());
-            }
-            (items0, int0, d0, rest)
-        });
-        timings.pass1_scan = t_p1.elapsed();
-        let t_p1_merge = Instant::now();
-        diags.extend(diags0);
-        let extra: usize = rest.iter().map(|(it, _, _)| it.len()).sum();
-        let mut all_items = items0;
-        all_items.reserve(extra);
-        for (mut items, local_int, local_diags) in rest {
-            diags.extend(local_diags);
-            let remap = master_int.merge_from(&local_int);
-            for item in &mut items {
-                remap_top_item(item, &remap);
-            }
-            all_items.extend(items);
-        }
-        timings.pass1_merge = t_p1_merge.elapsed();
-        (master_int, all_items)
-    };
     if diags.has_errors() {
-        return Err(CompileError::new(sources, diags));
+        return Err(CompileError::new(
+            sources_slot.into_inner().unwrap_or_else(SourceMap::new),
+            diags,
+        ));
     }
+    let sources = sources_slot.into_inner().unwrap();
 
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
     index.std_files = file_is_std;
-    let (prog, _) = compile_files_core(sources, index, &all_items, opts, timings, diags, false)?;
+    let (prog, _) = compile_files_core(sources, index, all_items, opts, timings, diags, false)?;
     Ok(prog)
 }
 
@@ -3754,6 +3904,7 @@ fn populate_link_metadata(
                 push_link_lib(&mut linked.link_libs, &ls.target, ls.weak);
             }
             if sig.is_extern
+                && sig.objc_sel.is_none()
                 && let Some(first_lib) = sig.link_libs.first()
             {
                 let sym_name = index.extern_symbol_name(sig).to_string();

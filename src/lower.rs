@@ -569,6 +569,10 @@ pub struct LowerScratch {
     vals_buf: Vec<ValueId>,
     c_abi_agg_params: Vec<Option<CAbiLanes>>,
     expr_has_control: Vec<u8>,
+    stmt_assign_state: Vec<u8>,
+    stmt_assign_mask: Vec<u64>,
+    stmt_assign_extra_range: Vec<(u32, u32)>,
+    stmt_assign_extra_pool: Vec<LocalId>,
     /// Per-function flat caches for synthesized FFI thunks
     trampoline_stubs: Vec<(TypeId, u32, u32)>,
     com_vtbl_thunks: Vec<(TypeId, u32, u32, u32)>,
@@ -602,6 +606,10 @@ impl LowerScratch {
         self.vals_buf.clear();
         self.c_abi_agg_params.clear();
         self.expr_has_control.clear();
+        self.stmt_assign_state.clear();
+        self.stmt_assign_mask.clear();
+        self.stmt_assign_extra_range.clear();
+        self.stmt_assign_extra_pool.clear();
         self.trampoline_stubs.clear();
         self.com_vtbl_thunks.clear();
         self.com_vtbl_fids.clear();
@@ -1076,6 +1084,10 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         saved_locals_stack: &mut scratch.saved_locals_stack,
         mutated_buf: &mut scratch.mutated_buf,
         expr_has_control: &mut scratch.expr_has_control,
+        stmt_assign_state: &mut scratch.stmt_assign_state,
+        stmt_assign_mask: &mut scratch.stmt_assign_mask,
+        stmt_assign_extra_range: &mut scratch.stmt_assign_extra_range,
+        stmt_assign_extra_pool: &mut scratch.stmt_assign_extra_pool,
         tys_buf: &mut scratch.tys_buf,
         vals_buf: &mut scratch.vals_buf,
         enable_profiling,
@@ -1362,6 +1374,10 @@ struct Lowerer<'a, I: SymInterner> {
     saved_locals_stack: &'a mut Vec<ValueId>,
     mutated_buf: &'a mut Vec<LocalId>,
     expr_has_control: &'a mut Vec<u8>,
+    stmt_assign_state: &'a mut Vec<u8>,
+    stmt_assign_mask: &'a mut Vec<u64>,
+    stmt_assign_extra_range: &'a mut Vec<(u32, u32)>,
+    stmt_assign_extra_pool: &'a mut Vec<LocalId>,
     tys_buf: &'a mut Vec<IrType>,
     vals_buf: &'a mut Vec<ValueId>,
     enable_profiling: bool,
@@ -28451,160 +28467,222 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn collect_assigned_locals_mask(&mut self, stmts: IdRange, mask: &mut u64) -> bool {
         let start = stmts.start as usize;
         let len = stmts.len as usize;
+        if len == 0 {
+            return false;
+        }
+        let use_memo = self.ast.stmts.len() >= 16;
+        let has_extra_locals = self.typed.locals.len() > 64;
+        if use_memo && self.stmt_assign_state.is_empty() {
+            let n = self.ast.stmts.len();
+            self.stmt_assign_state.resize(n, 0);
+            self.stmt_assign_mask.resize(n, 0);
+            if has_extra_locals {
+                self.stmt_assign_extra_range.resize(n, (0, 0));
+            }
+        }
         let mut has_bc = false;
         for i in 0..len {
             let sid = self.ast.stmt_ids[start + i];
-            match &self.ast.stmt(sid).kind {
-                StmtKind::Break | StmtKind::Continue => {
-                    has_bc = true;
+            let sidx = sid.0 as usize;
+            if use_memo {
+                let st = self.stmt_assign_state[sidx];
+                if st != 0 {
+                    *mask |= self.stmt_assign_mask[sidx];
+                    has_bc |= st == 2;
+                    if has_extra_locals {
+                        let (es, ee) = self.stmt_assign_extra_range[sidx];
+                        if es < ee {
+                            self.mutated_buf
+                                .extend_from_slice(&self.stmt_assign_extra_pool[es as usize..ee as usize]);
+                        }
+                    }
+                    continue;
                 }
-                StmtKind::VarDecl { init, .. } => {
-                    let e = *init;
-                    has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+            }
+            let mut sub_mask = 0u64;
+            let extra_mark = self.mutated_buf.len();
+            let sub_bc = self.collect_single_stmt_assigned_locals_mask(sid, &mut sub_mask);
+            if use_memo {
+                self.stmt_assign_mask[sidx] = sub_mask;
+                self.stmt_assign_state[sidx] = if sub_bc { 2 } else { 1 };
+                if has_extra_locals && self.mutated_buf.len() > extra_mark {
+                    if self.mutated_buf.len() - extra_mark > 1 {
+                        let tail = &mut self.mutated_buf[extra_mark..];
+                        tail.sort_unstable_by_key(|l| l.0);
+                        let mut w = 1usize;
+                        for r in 1..tail.len() {
+                            if tail[r] != tail[w - 1] {
+                                tail[w] = tail[r];
+                                w += 1;
+                            }
+                        }
+                        self.mutated_buf.truncate(extra_mark + w);
+                    }
+                    let ps = self.stmt_assign_extra_pool.len() as u32;
+                    self.stmt_assign_extra_pool
+                        .extend_from_slice(&self.mutated_buf[extra_mark..]);
+                    let pe = self.stmt_assign_extra_pool.len() as u32;
+                    self.stmt_assign_extra_range[sidx] = (ps, pe);
                 }
-                StmtKind::Assign { target, value, .. } => {
-                    if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+            }
+            *mask |= sub_mask;
+            has_bc |= sub_bc;
+        }
+        has_bc
+    }
+
+    fn collect_single_stmt_assigned_locals_mask(&mut self, sid: StmtId, mask: &mut u64) -> bool {
+        let mut has_bc = false;
+        match &self.ast.stmt(sid).kind {
+            StmtKind::Break | StmtKind::Continue => {
+                has_bc = true;
+            }
+            StmtKind::VarDecl { init, .. } => {
+                let e = *init;
+                has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+                    if lid.0 < 64 {
+                        *mask |= 1u64 << lid.0;
+                    } else {
+                        self.mutated_buf.push(lid);
+                    }
+                }
+                let t = *target;
+                match self.ast.expr(t).kind {
+                    ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+                        let bc = self.strip_parens(base);
+                        if self
+                            .simd_v128_ty(self.typed.expr_types[bc.0 as usize])
+                            .is_some()
+                            && matches!(self.ast.expr(bc).kind, ExprKind::Ident(_))
+                            && let Some(lid) = self.typed.expr_locals[bc.0 as usize]
+                        {
+                            if lid.0 < 64 {
+                                *mask |= 1u64 << lid.0;
+                            } else {
+                                self.mutated_buf.push(lid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let v = *value;
+                has_bc |= self.collect_expr_assigned_locals_mask(t, mask);
+                has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
+            }
+            StmtKind::MultiAssign { targets, values } => {
+                for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
+                    if let Some(lid) = mlid {
                         if lid.0 < 64 {
                             *mask |= 1u64 << lid.0;
                         } else {
                             self.mutated_buf.push(lid);
                         }
                     }
-                    let t = *target;
-                    match self.ast.expr(t).kind {
-                        ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
-                            let bc = self.strip_parens(base);
-                            if self
-                                .simd_v128_ty(self.typed.expr_types[bc.0 as usize])
-                                .is_some()
-                                && matches!(self.ast.expr(bc).kind, ExprKind::Ident(_))
-                                && let Some(lid) = self.typed.expr_locals[bc.0 as usize]
-                            {
-                                if lid.0 < 64 {
-                                    *mask |= 1u64 << lid.0;
+                }
+                let v_start = values.start as usize;
+                let v_len = values.len as usize;
+                for vi in 0..v_len {
+                    let ve = self.ast.expr_ids[v_start + vi];
+                    has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
+                }
+            }
+            StmtKind::StructDestruct { targets, value, .. } => {
+                for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
+                    if let Some((lid, _)) = slid {
+                        if lid.0 < 64 {
+                            *mask |= 1u64 << lid.0;
+                        } else {
+                            self.mutated_buf.push(lid);
+                        }
+                    }
+                }
+                let v = *value;
+                has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
+            }
+            StmtKind::LoopInfinite { body } => {
+                let b = *body;
+                let _ = self.collect_assigned_locals_mask(b, mask);
+            }
+            StmtKind::LoopCond { cond, body } => {
+                let c = *cond;
+                let b = *body;
+                let _ = self.collect_expr_assigned_locals_mask(c, mask);
+                let _ = self.collect_assigned_locals_mask(b, mask);
+            }
+            StmtKind::LoopFor(fl_idx) => {
+                let fl = self.ast.for_loops[*fl_idx as usize];
+                let _ = self.collect_expr_assigned_locals_mask(fl.iter, mask);
+                if let Some(flt) = fl.filter {
+                    let _ = self.collect_expr_assigned_locals_mask(flt, mask);
+                }
+                let _ = self.collect_assigned_locals_mask(fl.body, mask);
+            }
+            StmtKind::ParLoop(pl_idx) => {
+                let pl = self.ast.par_loops[*pl_idx as usize];
+                let _ = self.collect_expr_assigned_locals_mask(pl.iter, mask);
+                if let Some(flt) = pl.filter {
+                    let _ = self.collect_expr_assigned_locals_mask(flt, mask);
+                }
+                let rstart = pl.reductions.start as usize;
+                let rlen = pl.reductions.len as usize;
+                for ri in 0..rlen {
+                    let spec = self.ast.reductions[rstart + ri];
+                    if spec.op != ReduceOp::Collect {
+                        for (idx, l) in self.typed.locals.iter().enumerate() {
+                            if l.name == spec.var {
+                                if idx < 64 {
+                                    *mask |= 1u64 << idx;
                                 } else {
-                                    self.mutated_buf.push(lid);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    let v = *value;
-                    has_bc |= self.collect_expr_assigned_locals_mask(t, mask);
-                    has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
-                }
-                StmtKind::MultiAssign { targets, values } => {
-                    for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
-                        if let Some(lid) = mlid {
-                            if lid.0 < 64 {
-                                *mask |= 1u64 << lid.0;
-                            } else {
-                                self.mutated_buf.push(lid);
-                            }
-                        }
-                    }
-                    let v_start = values.start as usize;
-                    let v_len = values.len as usize;
-                    for vi in 0..v_len {
-                        let ve = self.ast.expr_ids[v_start + vi];
-                        has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
-                    }
-                }
-                StmtKind::StructDestruct { targets, value, .. } => {
-                    for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
-                        if let Some((lid, _)) = slid {
-                            if lid.0 < 64 {
-                                *mask |= 1u64 << lid.0;
-                            } else {
-                                self.mutated_buf.push(lid);
-                            }
-                        }
-                    }
-                    let v = *value;
-                    has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
-                }
-                StmtKind::LoopInfinite { body } => {
-                    let b = *body;
-                    let _ = self.collect_assigned_locals_mask(b, mask);
-                }
-                StmtKind::LoopCond { cond, body } => {
-                    let c = *cond;
-                    let b = *body;
-                    let _ = self.collect_expr_assigned_locals_mask(c, mask);
-                    let _ = self.collect_assigned_locals_mask(b, mask);
-                }
-                StmtKind::LoopFor(fl_idx) => {
-                    let fl = self.ast.for_loops[*fl_idx as usize];
-                    let _ = self.collect_expr_assigned_locals_mask(fl.iter, mask);
-                    if let Some(flt) = fl.filter {
-                        let _ = self.collect_expr_assigned_locals_mask(flt, mask);
-                    }
-                    let _ = self.collect_assigned_locals_mask(fl.body, mask);
-                }
-                StmtKind::ParLoop(pl_idx) => {
-                    let pl = self.ast.par_loops[*pl_idx as usize];
-                    let _ = self.collect_expr_assigned_locals_mask(pl.iter, mask);
-                    if let Some(flt) = pl.filter {
-                        let _ = self.collect_expr_assigned_locals_mask(flt, mask);
-                    }
-                    let rstart = pl.reductions.start as usize;
-                    let rlen = pl.reductions.len as usize;
-                    for ri in 0..rlen {
-                        let spec = self.ast.reductions[rstart + ri];
-                        if spec.op != ReduceOp::Collect {
-                            for (idx, l) in self.typed.locals.iter().enumerate() {
-                                if l.name == spec.var {
-                                    if idx < 64 {
-                                        *mask |= 1u64 << idx;
-                                    } else {
-                                        self.mutated_buf.push(LocalId(idx as u32));
-                                    }
+                                    self.mutated_buf.push(LocalId(idx as u32));
                                 }
                             }
                         }
                     }
-                    let _ = self.collect_assigned_locals_mask(pl.body, mask);
                 }
-                StmtKind::Parallel { body } => {
-                    let b = *body;
-                    has_bc |= self.collect_assigned_locals_mask(b, mask);
-                }
-                StmtKind::With {
-                    is_mut,
-                    expr,
-                    alias,
-                    body,
-                } => {
-                    let e = *expr;
-                    let b = *body;
-                    if *is_mut && alias.is_some() {
-                        let ec = self.strip_parens(e);
-                        if let Some(orig_lid) = self.typed.expr_locals[ec.0 as usize] {
-                            if orig_lid.0 < 64 {
-                                *mask |= 1u64 << orig_lid.0;
-                            } else {
-                                self.mutated_buf.push(orig_lid);
-                            }
+                let _ = self.collect_assigned_locals_mask(pl.body, mask);
+            }
+            StmtKind::Parallel { body } => {
+                let b = *body;
+                has_bc |= self.collect_assigned_locals_mask(b, mask);
+            }
+            StmtKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => {
+                let e = *expr;
+                let b = *body;
+                if *is_mut && alias.is_some() {
+                    let ec = self.strip_parens(e);
+                    if let Some(orig_lid) = self.typed.expr_locals[ec.0 as usize] {
+                        if orig_lid.0 < 64 {
+                            *mask |= 1u64 << orig_lid.0;
+                        } else {
+                            self.mutated_buf.push(orig_lid);
                         }
                     }
-                    has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
-                    has_bc |= self.collect_assigned_locals_mask(b, mask);
                 }
-                StmtKind::Unsafe { body } | StmtKind::Profile { body, .. } => {
-                    let b = *body;
-                    has_bc |= self.collect_assigned_locals_mask(b, mask);
-                }
-                StmtKind::Defer(e) | StmtKind::Expr(e) => {
-                    let e = *e;
-                    has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
-                }
-                StmtKind::Return(vals) => {
-                    let v_start = vals.start as usize;
-                    let v_len = vals.len as usize;
-                    for vi in 0..v_len {
-                        let ve = self.ast.expr_ids[v_start + vi];
-                        has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
-                    }
+                has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+                has_bc |= self.collect_assigned_locals_mask(b, mask);
+            }
+            StmtKind::Unsafe { body } | StmtKind::Profile { body, .. } => {
+                let b = *body;
+                has_bc |= self.collect_assigned_locals_mask(b, mask);
+            }
+            StmtKind::Defer(e) | StmtKind::Expr(e) => {
+                let e = *e;
+                has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+            }
+            StmtKind::Return(vals) => {
+                let v_start = vals.start as usize;
+                let v_len = vals.len as usize;
+                for vi in 0..v_len {
+                    let ve = self.ast.expr_ids[v_start + vi];
+                    has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
                 }
             }
         }
@@ -28992,6 +29070,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 saved_locals_stack: &mut sub_scratch.saved_locals_stack,
                 mutated_buf: &mut sub_scratch.mutated_buf,
                 expr_has_control: &mut sub_scratch.expr_has_control,
+                stmt_assign_state: &mut sub_scratch.stmt_assign_state,
+                stmt_assign_mask: &mut sub_scratch.stmt_assign_mask,
+                stmt_assign_extra_range: &mut sub_scratch.stmt_assign_extra_range,
+                stmt_assign_extra_pool: &mut sub_scratch.stmt_assign_extra_pool,
                 tys_buf: &mut sub_scratch.tys_buf,
                 vals_buf: &mut sub_scratch.vals_buf,
                 enable_profiling: self.enable_profiling,

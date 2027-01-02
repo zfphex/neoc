@@ -655,7 +655,7 @@ pub struct ProgramIndex {
     pub file_pkgs: Vec<PackageId>,
     pub std_files: Vec<bool>,
     pub file_names: Vec<String>,
-    pub file_line_starts: Vec<Vec<u32>>,
+    pub file_line_starts: Vec<std::sync::Arc<Vec<u32>>>,
     pub file_import_entries: Vec<(SymId, PackageId)>,
     pub file_import_ranges: Vec<(u32, u32)>,
     pub type_pkgs: Vec<PackageId>,
@@ -673,6 +673,8 @@ pub struct ProgramIndex {
     cached_gpu_shader: Option<TypeId>,
     /// Precomputed `BorrowPresence` (mut_only = false) indexed by global `TypeId.0`.
     borrow_presence: Vec<u8>,
+    /// Precomputed `V128Lane` tag indexed by global `TypeId.0` (`0` = none, `1..=6` = lane).
+    simd_lane_by_type: Vec<u8>,
     /// Precomputed `0`/`1` flag per global `TypeId.0`: `1` iff the type (or any nested field/variant)
     /// has a `@drop` or COM drop hook whose capabilities/OS/arch need checking on binding/move.
     has_drop_hook: Vec<u8>,
@@ -1377,6 +1379,7 @@ impl ProgramIndex {
             cached_u32x3: None,
             cached_gpu_shader: None,
             borrow_presence: Vec::new(),
+            simd_lane_by_type: Vec::new(),
             has_drop_hook: Vec::new(),
             any_drop_fn: false,
             any_rowid_type: false,
@@ -2296,13 +2299,8 @@ impl ProgramIndex {
         }
     }
 
-    /// If `ty` is a 128-bit `@simd` value (`struct`, `distinct [T, N]`, or `SimdVec`)
-    /// matching a hardware `V128Lane`, returns that lane.
     #[inline]
-    pub fn simd_v128_lane(&self, extra: &[TypeMeta], ty: TypeId) -> Option<crate::ir::V128Lane> {
-        if ty.0 <= TypeId::ASM_F64X4.0 || ty.is_infer() {
-            return None;
-        }
+    fn compute_simd_v128_lane_raw(&self, extra: &[TypeMeta], ty: TypeId) -> Option<crate::ir::V128Lane> {
         let meta = if (ty.0 as usize) < self.types.len() {
             &self.types[ty.0 as usize]
         } else {
@@ -2341,6 +2339,29 @@ impl ProgramIndex {
             (TypeId::I8 | TypeId::U8, 16) => Some(crate::ir::V128Lane::I8x16),
             _ => None,
         }
+    }
+
+    /// If `ty` is a 128-bit `@simd` value (`struct`, `distinct [T, N]`, or `SimdVec`)
+    /// matching a hardware `V128Lane`, returns that lane.
+    #[inline]
+    pub fn simd_v128_lane(&self, extra: &[TypeMeta], ty: TypeId) -> Option<crate::ir::V128Lane> {
+        if ty.0 <= TypeId::ASM_F64X4.0 || ty.is_infer() {
+            return None;
+        }
+        let idx = ty.0 as usize;
+        if let Some(&tag) = self.simd_lane_by_type.get(idx) {
+            return match tag {
+                0 => None,
+                1 => Some(crate::ir::V128Lane::F32x4),
+                2 => Some(crate::ir::V128Lane::F64x2),
+                3 => Some(crate::ir::V128Lane::I32x4),
+                4 => Some(crate::ir::V128Lane::I64x2),
+                5 => Some(crate::ir::V128Lane::I16x8),
+                6 => Some(crate::ir::V128Lane::I8x16),
+                _ => None,
+            };
+        }
+        self.compute_simd_v128_lane_raw(extra, ty)
     }
 
     /// Returns the 128-bit hardware vector lane for either an `AsmVec(V128)` or a 128-bit `@simd` type.
@@ -2997,6 +3018,87 @@ impl ProgramIndex {
             }
         }
 
+        // Precompute `BorrowPresence` memo table once (O(N), cycle-safe), reused during
+        // function registration and finalized into `self.borrow_presence`.
+        fn fill_bp_cached(tid: TypeId, types: &[TypeMeta], bp: &mut [u8]) -> u8 {
+            let idx = tid.0 as usize;
+            if idx >= types.len() {
+                return 0;
+            }
+            let cur = bp[idx];
+            if cur < 3 {
+                return cur;
+            }
+            if cur == 0xFE {
+                return 0; // Recursive back-edge
+            }
+            bp[idx] = 0xFE;
+            let res = if tid == TypeId::STR || tid == TypeId::CSTR || tid == TypeId::WSTR {
+                1
+            } else {
+                match &types[idx].kind {
+                    TypeKind::Slice { .. }
+                    | TypeKind::View(_)
+                    | TypeKind::RowId(_)
+                    | TypeKind::Cursor { .. } => 2,
+                    TypeKind::CStr | TypeKind::WStr => 1,
+                    TypeKind::Array { elem, .. }
+                    | TypeKind::Option(elem)
+                    | TypeKind::Vec(elem)
+                    | TypeKind::Box(elem)
+                    | TypeKind::Shared(elem)
+                    | TypeKind::RingTx(elem)
+                    | TypeKind::RingRx(elem)
+                    | TypeKind::Task(elem)
+                    | TypeKind::TripleWriter(elem)
+                    | TypeKind::TripleReader(elem) => fill_bp_cached(*elem, types, bp),
+                    TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+                        fill_bp_cached(*underlying, types, bp)
+                    }
+                    TypeKind::Table(tm) => fill_bp_cached(tm.row_ty, types, bp),
+                    TypeKind::Map(a, b) | TypeKind::Result(a, b) => {
+                        fill_bp_cached(*a, types, bp).max(fill_bp_cached(*b, types, bp))
+                    }
+                    TypeKind::Tuple(elems) => {
+                        let mut acc = 0u8;
+                        for &e in elems {
+                            acc = acc.max(fill_bp_cached(e, types, bp));
+                            if acc == 2 {
+                                break;
+                            }
+                        }
+                        acc
+                    }
+                    TypeKind::Struct(sm) => {
+                        let mut acc = 0u8;
+                        for f in &sm.fields {
+                            acc = acc.max(fill_bp_cached(f.ty, types, bp));
+                            if acc == 2 {
+                                break;
+                            }
+                        }
+                        acc
+                    }
+                    TypeKind::Enum(em) => {
+                        let mut acc = 0u8;
+                        'variants: for v in &em.variants {
+                            for &p in &v.payload {
+                                acc = acc.max(fill_bp_cached(p, types, bp));
+                                if acc == 2 {
+                                    break 'variants;
+                                }
+                            }
+                        }
+                        acc
+                    }
+                    _ => 0,
+                }
+            };
+            bp[idx] = res;
+            res
+        }
+        let mut bp_cache = vec![0xFFu8; self.types.len()];
+
         // Sub-pass 1f: Evaluate top-level `static_assert(cond, "msg"?)` declarations (`test.assert`).
         for item in items {
             if let TopItem::StaticAssert(sa) = item {
@@ -3133,7 +3235,15 @@ impl ProgramIndex {
                         }
                     }
                     // `types.slice.scope` & `items.fn.from`: returning a slice requires `from param`.
-                    if self.type_contains_slice(ret_ty) && origin_params.is_empty() {
+                    let ret_has_slice = if ret_ty.0 <= TypeId::ASM_F64X4.0 {
+                        false
+                    } else {
+                        if bp_cache.len() < self.types.len() {
+                            bp_cache.resize(self.types.len(), 0xFF);
+                        }
+                        fill_bp_cached(ret_ty, &self.types, &mut bp_cache) == 2
+                    };
+                    if ret_has_slice && origin_params.is_empty() {
                         diags.error(
                             hdr.header_span,
                             "items.fn.from",
@@ -3152,7 +3262,7 @@ impl ProgramIndex {
                         }
                     }
                     // Mutable slice returns require every listed origin parameter to be mutable.
-                    if self.type_contains_mut_slice(ret_ty) {
+                    if ret_has_slice && !origin_params.is_empty() && self.type_contains_mut_slice(ret_ty) {
                         for &pidx in &origin_params {
                             let p = &params[pidx as usize];
                             let param_is_mut = p.mode == ParamMode::Mut
@@ -4325,92 +4435,32 @@ impl ProgramIndex {
             }
             self.kernel_impls.entry(kfid).or_default().push((target, asm_fid));
         }
-        // Precompute `BorrowPresence` for all global types once (O(N), cycle-safe).
+        // Finish `BorrowPresence` for all global types once (reusing `bp_cache` populated above).
         let ntypes = self.types.len();
-        let mut bp = vec![0xFFu8; ntypes];
-        fn fill_bp(tid: TypeId, types: &[TypeMeta], bp: &mut [u8]) -> u8 {
-            let idx = tid.0 as usize;
-            if idx >= types.len() {
-                return 0;
-            }
-            let cur = bp[idx];
-            if cur < 3 {
-                return cur;
-            }
-            if cur == 0xFE {
-                return 0; // Recursive back-edge
-            }
-            bp[idx] = 0xFE;
-            let res = if tid == TypeId::STR || tid == TypeId::CSTR || tid == TypeId::WSTR {
-                1
-            } else {
-                match &types[idx].kind {
-                    TypeKind::Slice { .. }
-                    | TypeKind::View(_)
-                    | TypeKind::RowId(_)
-                    | TypeKind::Cursor { .. } => 2,
-                    TypeKind::CStr | TypeKind::WStr => 1,
-                    TypeKind::Array { elem, .. }
-                    | TypeKind::Option(elem)
-                    | TypeKind::Vec(elem)
-                    | TypeKind::Box(elem)
-                    | TypeKind::Shared(elem)
-                    | TypeKind::RingTx(elem)
-                    | TypeKind::RingRx(elem)
-                    | TypeKind::Task(elem)
-                    | TypeKind::TripleWriter(elem)
-                    | TypeKind::TripleReader(elem) => fill_bp(*elem, types, bp),
-                    TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-                        fill_bp(*underlying, types, bp)
-                    }
-                    TypeKind::Table(tm) => fill_bp(tm.row_ty, types, bp),
-                    TypeKind::Map(a, b) | TypeKind::Result(a, b) => {
-                        fill_bp(*a, types, bp).max(fill_bp(*b, types, bp))
-                    }
-                    TypeKind::Tuple(elems) => {
-                        let mut acc = 0u8;
-                        for &e in elems {
-                            acc = acc.max(fill_bp(e, types, bp));
-                            if acc == 2 {
-                                break;
-                            }
-                        }
-                        acc
-                    }
-                    TypeKind::Struct(sm) => {
-                        let mut acc = 0u8;
-                        for f in &sm.fields {
-                            acc = acc.max(fill_bp(f.ty, types, bp));
-                            if acc == 2 {
-                                break;
-                            }
-                        }
-                        acc
-                    }
-                    TypeKind::Enum(em) => {
-                        let mut acc = 0u8;
-                        'variants: for v in &em.variants {
-                            for &p in &v.payload {
-                                acc = acc.max(fill_bp(p, types, bp));
-                                if acc == 2 {
-                                    break 'variants;
-                                }
-                            }
-                        }
-                        acc
-                    }
-                    _ => 0,
-                }
-            };
-            bp[idx] = res;
-            res
+        if bp_cache.len() < ntypes {
+            bp_cache.resize(ntypes, 0xFF);
         }
         for i in 0..ntypes {
-            if bp[i] == 0xFF {
-                fill_bp(TypeId(i as u32), &self.types, &mut bp);
+            if bp_cache[i] == 0xFF {
+                fill_bp_cached(TypeId(i as u32), &self.types, &mut bp_cache);
             }
         }
-        self.borrow_presence = bp;
+        self.borrow_presence = bp_cache;
+
+        // Precompute dense 1-byte `V128Lane` lookup table for O(1) L1-hot `simd_v128_lane`.
+        let mut sl = vec![0u8; ntypes];
+        for i in (TypeId::ASM_F64X4.0 as usize + 1)..ntypes {
+            sl[i] = match self.compute_simd_v128_lane_raw(&[], TypeId(i as u32)) {
+                None => 0,
+                Some(crate::ir::V128Lane::F32x4) => 1,
+                Some(crate::ir::V128Lane::F64x2) => 2,
+                Some(crate::ir::V128Lane::I32x4) => 3,
+                Some(crate::ir::V128Lane::I64x2) => 4,
+                Some(crate::ir::V128Lane::I16x8) => 5,
+                Some(crate::ir::V128Lane::I8x16) => 6,
+            };
+        }
+        self.simd_lane_by_type = sl;
 
         // Precompute `has_drop_hook` for all global types once (O(N), cycle-safe) only when
         // at least one `@drop` / `@com_drop` hook exists in the program.

@@ -336,6 +336,26 @@ crate::export_rt! {
     }
 }
 
+/// Hardware-accelerated SHA-256 via macOS CommonCrypto (`CC_SHA256` in `libSystem`),
+/// used by `neoc` for fast Mach-O ad-hoc `LC_CODE_SIGNATURE` page hashing.
+#[cfg(target_os = "macos")]
+pub fn sha256_hw(data: &[u8]) -> Option<[u8; 32]> {
+    let len = u32::try_from(data.len()).ok()?;
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let mut out = [0u8; 32];
+    unsafe {
+        CC_SHA256(data.as_ptr(), len, out.as_mut_ptr());
+    }
+    Some(out)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sha256_hw(_data: &[u8]) -> Option<[u8; 32]> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

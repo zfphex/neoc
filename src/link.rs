@@ -757,11 +757,19 @@ fn resolve_jit_objc_ref(name: &str, is_class: bool) -> usize {
     }
 }
 
+#[inline]
+fn is_neort_symbol_prefix(sym: &str) -> bool {
+    sym.starts_with("rt_")
+        || sym.starts_with("neolang_")
+        || sym.starts_with("neoaudio_")
+        || sym.starts_with("neort_")
+}
+
 fn classify_import_lib(sym: &str) -> ImportLib {
-    if sym.starts_with("rt_")
-        || crate::runtime::RuntimeFn::from_symbol_name(sym).is_some()
-    {
+    if is_neort_symbol_prefix(sym) {
         ImportLib::Runtime
+    } else if sym.starts_with("objc_") {
+        ImportLib::Named("libobjc.A.dylib".to_string())
     } else {
         ImportLib::System
     }
@@ -4949,11 +4957,7 @@ pub fn link_worker_chunks_full(
                                 existing
                             } else {
                                 let stub_off = emit_aot_stub(arch, &mut code);
-                                let lib = if sym.starts_with("objc_") {
-                                    ImportLib::Named("libobjc.A.dylib".to_string())
-                                } else {
-                                    ImportLib::Runtime
-                                };
+                                let lib = classify_import_lib(sym);
                                 imports.push(ImportEntry {
                                     name: sym.to_string(),
                                     lib,
@@ -5114,6 +5118,9 @@ pub fn link_worker_chunks_full(
 /// Minimal pure-Rust SHA-256 (FIPS 180-4) used for self-contained Mach-O ad-hoc
 /// `LC_CODE_SIGNATURE` generation (zero external `codesign` or `cc`/`ld` required).
 fn sha256(data: &[u8]) -> [u8; 32] {
+    if let Some(digest) = crate::runtime::hash::sha256_hw(data) {
+        return digest;
+    }
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -5467,6 +5474,18 @@ fn push_macho_dylib_cmd(out: &mut Vec<u8>, path: &str, weak: bool, compat: u32, 
     }
 }
 
+fn push_macho_rpath(out: &mut Vec<u8>, path: &str) {
+    let cmdsize = align_up_usize(12 + path.len() + 1, 8) as u32;
+    out.extend_from_slice(&0x8000_001Cu32.to_le_bytes()); // LC_RPATH
+    out.extend_from_slice(&cmdsize.to_le_bytes());
+    out.extend_from_slice(&12u32.to_le_bytes()); // path.offset
+    out.extend_from_slice(path.as_bytes());
+    out.push(0);
+    while out.len() & 7 != 0 {
+        out.push(0);
+    }
+}
+
 pub(crate) fn resolve_macho_link_path(target: &str) -> String {
     if target.starts_with('/') || target.starts_with("@rpath/") || target.starts_with("@loader_path/") || target.starts_with("@executable_path/") {
         return target.to_string();
@@ -5492,25 +5511,53 @@ pub fn emit_macho_64(prog: &LinkedProgram) -> Vec<u8> {
 /// Emits a directly runnable 64-bit Mach-O executable, binding any `ImportLib::Runtime`
 /// imports to `rt_dylib_path` (defaulting to `@executable_path/libneoc.dylib`).
 pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&str>) -> Vec<u8> {
+    emit_macho_64_with_runtime_and_rpaths(prog, rt_dylib_path, &[], &[])
+}
+
+/// Emits a directly runnable 64-bit Mach-O executable with zero external linker (`cc`/`ld`)
+/// or `codesign`, binding `ImportLib::Runtime` imports to `rt_dylib_path`, embedding
+/// `LC_RPATH` entries, and adding any extra `--load` libraries.
+pub fn emit_macho_64_with_runtime_and_rpaths(
+    prog: &LinkedProgram,
+    rt_dylib_path: Option<&str>,
+    rpaths: &[&str],
+    extra_libs: &[String],
+) -> Vec<u8> {
     const PAGE_SIZE: u64 = 0x4000;
     const TEXT_VMADDR: u64 = 0x1_0000_0000;
     const TEXT_OFF: u64 = 0x4000;
 
     let has_imports = !prog.imports.is_empty();
     let needs_runtime_dylib = prog.imports.iter().any(|i| i.lib == ImportLib::Runtime);
-    let rt_path = rt_dylib_path.unwrap_or("@executable_path/libneoc.dylib");
+    let rt_path = rt_dylib_path.unwrap_or("@executable_path/libneort.dylib");
 
-    // Collect deduplicated selector and foreign class tables (merging metadata + AOT patch sites).
-    let mut objc_sels: Vec<String> = prog.objc_selectors.clone();
+    // Collect deduplicated selector and foreign class tables strictly from live AOT patch sites
+    // (avoiding dead/protocol-only declarations like `NSDraggingInfo` that have no `_OBJC_CLASS_$_` symbol),
+    // preserving each class's `@link` framework metadata from `prog.objc_classes`.
+    let mut objc_sels: Vec<String> = Vec::new();
+    let mut objc_sel_idx: FxHashMap<&str, usize> = FxHashMap::default();
     for (_, sel) in &prog.objc_selref_patches {
-        if !objc_sels.contains(sel) {
+        if !objc_sel_idx.contains_key(sel.as_str()) {
+            let idx = objc_sels.len();
+            objc_sel_idx.insert(sel.as_str(), idx);
             objc_sels.push(sel.clone());
         }
     }
-    let mut objc_clss: Vec<(String, Option<String>)> = prog.objc_classes.clone();
+    let mut cls_lib_map: FxHashMap<&str, Option<&str>> = FxHashMap::default();
+    for (c, lib) in &prog.objc_classes {
+        cls_lib_map.insert(c.as_str(), lib.as_deref());
+    }
+    let mut objc_clss: Vec<(String, Option<String>)> = Vec::new();
+    let mut objc_cls_idx: FxHashMap<&str, usize> = FxHashMap::default();
     for (_, cls) in &prog.objc_classref_patches {
-        if !objc_clss.iter().any(|(c, _)| c == cls) {
-            objc_clss.push((cls.clone(), None));
+        if !objc_cls_idx.contains_key(cls.as_str()) {
+            let idx = objc_clss.len();
+            objc_cls_idx.insert(cls.as_str(), idx);
+            let lib = cls_lib_map
+                .get(cls.as_str())
+                .and_then(|o| *o)
+                .map(str::to_string);
+            objc_clss.push((cls.clone(), lib));
         }
     }
 
@@ -5521,6 +5568,12 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         let resolved = resolve_macho_link_path(target);
         if !extra_dylibs.iter().any(|(_, r, _)| r == &resolved) {
             extra_dylibs.push((target.clone(), resolved, *weak));
+        }
+    }
+    for target in extra_libs {
+        let resolved = resolve_macho_link_path(target);
+        if !extra_dylibs.iter().any(|(_, r, _)| r == &resolved) {
+            extra_dylibs.push((target.clone(), resolved, false));
         }
     }
     for imp in &prog.imports {
@@ -6057,6 +6110,12 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         push_macho_dylib_cmd(&mut cmds, resolved, *weak, 0x0001_0000, 0x0001_0000);
         ncmds += 1;
     }
+    for rp in rpaths {
+        if !rp.is_empty() {
+            push_macho_rpath(&mut cmds, rp);
+            ncmds += 1;
+        }
+    }
 
     // 15. LC_CODE_SIGNATURE (0x1D)
     cmds.extend_from_slice(&0x1Du32.to_le_bytes());
@@ -6136,8 +6195,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
             }
         }
     }
-    let uuid_digest = sha256(&out[text_start..text_end]);
-    out[uuid_file_off..uuid_file_off + 16].copy_from_slice(&uuid_digest[..16]);
+    // `LC_UUID` is filled below from the CodeDirectory page hashes (avoids hashing `__text` twice).
 
     if has_objc {
         out.resize(methname_fileoff as usize, 0);
@@ -6191,13 +6249,26 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     sig[92..100].copy_from_slice(&text_seg_size.to_be_bytes()); // execSegLimit
     sig[100..108].copy_from_slice(&1u64.to_be_bytes()); // CS_EXECSEG_MAIN_BINARY
     sig[108..108 + cs_ident.len()].copy_from_slice(cs_ident);
-    let mut hash_pos = 108 + cs_ident.len();
-    for page_idx in 0..n_code_slots as usize {
+    let hash_base = 108 + cs_ident.len();
+    // Hash pages 1..n_code_slots first, derive deterministic `LC_UUID` (in page 0) from those
+    // page hashes + file length, then hash page 0 so the full binary is hashed only once.
+    for page_idx in 1..n_code_slots as usize {
         let start = page_idx * 4096;
         let end = (start + 4096).min(cs_off as usize);
         let digest = sha256(&signed_bytes[start..end]);
-        sig[hash_pos..hash_pos + 32].copy_from_slice(&digest);
-        hash_pos += 32;
+        let pos = hash_base + page_idx * 32;
+        sig[pos..pos + 32].copy_from_slice(&digest);
+    }
+    let uuid_digest = if n_code_slots > 1 {
+        sha256(&sig[hash_base + 32..hash_base + (n_code_slots as usize) * 32])
+    } else {
+        sha256(&signed_bytes[0..cs_off as usize])
+    };
+    signed_bytes[uuid_file_off..uuid_file_off + 16].copy_from_slice(&uuid_digest[..16]);
+    if n_code_slots > 0 {
+        let end0 = 4096.min(cs_off as usize);
+        let digest0 = sha256(&signed_bytes[0..end0]);
+        sig[hash_base..hash_base + 32].copy_from_slice(&digest0);
     }
 
     out

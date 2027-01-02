@@ -1,8 +1,7 @@
 //! Source spans, line/column lookup, arena string interner (`SymId`), and
 //! structured diagnostics tagged with normative `spec/` rule IDs.
 
-use rustc_hash::FxHasher;
-use std::hash::Hasher;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Spans & SourceMap
@@ -60,36 +59,68 @@ pub struct LineCol {
     pub col: u32,
 }
 
+/// Computes byte offsets of every line start (`[0, nl1+1, nl2+1, ...]`) in one tight SWAR pass.
+pub fn compute_line_starts(bytes: &[u8]) -> Vec<u32> {
+    let len = bytes.len();
+    let mut line_starts = Vec::with_capacity(len / 32 + 1);
+    line_starts.push(0);
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    let mut base = 0usize;
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let x = word ^ NL;
+        let mut mask = x.wrapping_sub(LO) & !x & HI;
+        while mask != 0 {
+            let tz = if cfg!(target_endian = "little") {
+                mask.trailing_zeros() >> 3
+            } else {
+                mask.leading_zeros() >> 3
+            };
+            line_starts.push((base + tz as usize + 1) as u32);
+            if cfg!(target_endian = "little") {
+                mask &= mask - 1;
+            } else {
+                mask &= !(0x80u64 << (56 - (tz << 3)));
+            }
+        }
+        base += 8;
+    }
+    while base < len {
+        if bytes[base] == b'\n' {
+            line_starts.push((base + 1) as u32);
+        }
+        base += 1;
+    }
+    line_starts
+}
+
 #[derive(Debug)]
 pub struct SourceFile {
     pub id: FileId,
     pub name: String,
     pub text: String,
-    line_starts: Vec<u32>,
+    line_starts: Arc<Vec<u32>>,
 }
 
 impl SourceFile {
     pub fn new(id: FileId, name: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut line_starts = Vec::with_capacity(len / 32 + 1);
-        line_starts.push(0);
-        let mut pos = 0;
-        while pos < len {
-            let nl = crate::lexer::find_newline(bytes, pos);
-            if nl >= len {
-                break;
-            }
-            line_starts.push((nl + 1) as u32);
-            pos = nl + 1;
-        }
+        let line_starts = Arc::new(compute_line_starts(text.as_bytes()));
         Self {
             id,
             name: name.into(),
             text,
             line_starts,
         }
+    }
+
+    #[inline]
+    pub fn line_starts_arc(&self) -> Arc<Vec<u32>> {
+        Arc::clone(&self.line_starts)
     }
 
     #[inline]
@@ -235,7 +266,7 @@ impl Interner {
         if (self.entries.len() + 1) * 10 >= self.table.len() * 7 {
             self.grow_to((self.table.len() * 2).max(32));
         }
-        let hash = fx_hash_bytes(s.as_bytes());
+        let hash = fast_ident_hash(s.as_bytes());
         self.intern_with_hash(s, hash)
     }
 
@@ -244,20 +275,22 @@ impl Interner {
         let mask = self.table.len() - 1;
         let mut slot = (hash as usize) & mask;
         let sb = s.as_bytes();
+        let slen = sb.len() as u32;
+        let buf_b = self.buf.as_bytes();
         loop {
             let cell = self.table[slot];
             if cell == 0 {
                 let id = SymId(self.entries.len() as u32);
                 let start = self.buf.len() as u32;
                 self.buf.push_str(s);
-                self.entries.push((start, sb.len() as u32, hash));
+                self.entries.push((start, slen, hash));
                 self.table[slot] = id.0 + 1;
                 return id;
             }
             let (start, len, eh) = self.entries[(cell - 1) as usize];
             if eh == hash
-                && (len as usize) == sb.len()
-                && &self.buf.as_bytes()[start as usize..(start + len) as usize] == sb
+                && len == slen
+                && eq_bytes_inline(&buf_b[start as usize..(start + len) as usize], sb)
             {
                 return SymId(cell - 1);
             }
@@ -265,11 +298,17 @@ impl Interner {
         }
     }
 
+    #[inline]
     pub fn lookup(&self, s: &str) -> Option<SymId> {
-        let hash = fx_hash_bytes(s.as_bytes());
+        self.lookup_with_hash(s, fast_ident_hash(s.as_bytes()))
+    }
+
+    #[inline]
+    pub fn lookup_with_hash(&self, s: &str, hash: u32) -> Option<SymId> {
         let mask = self.table.len() - 1;
         let mut slot = (hash as usize) & mask;
         let sb = s.as_bytes();
+        let slen = sb.len() as u32;
         let buf_b = self.buf.as_bytes();
         loop {
             let cell = self.table[slot];
@@ -278,7 +317,7 @@ impl Interner {
             }
             let (start, len, eh) = self.entries[(cell - 1) as usize];
             if eh == hash
-                && (len as usize) == sb.len()
+                && len == slen
                 && eq_bytes_inline(&buf_b[start as usize..(start + len) as usize], sb)
             {
                 return Some(SymId(cell - 1));
@@ -446,14 +485,14 @@ impl<'a> LocalInterner<'a> {
     }
 
     #[inline]
-    fn lookup_base_cached(&mut self, s: &str, h: usize) -> Option<SymId> {
+    fn lookup_base_cached(&mut self, s: &str, h32: u32) -> Option<SymId> {
         let Some(cache) = &mut self.base_cache else {
-            return self.base.lookup(s);
+            return self.base.lookup_with_hash(s, h32);
         };
         let sb = s.as_bytes();
         let slen = sb.len();
         if slen <= u16::MAX as usize {
-            let slot = h & 1023;
+            let slot = (h32 as usize) & 1023;
             let (cs, cl, ctag) = cache[slot];
             if ctag != 0 && (cl as usize) == slen {
                 let cbytes = &self.base_cache_buf.as_bytes()[cs as usize..(cs as usize) + slen];
@@ -465,7 +504,7 @@ impl<'a> LocalInterner<'a> {
                     };
                 }
             }
-            let res = self.base.lookup(s);
+            let res = self.base.lookup_with_hash(s, h32);
             let new_start = self.base_cache_buf.len() as u32;
             self.base_cache_buf.push_str(s);
             let tag = match res {
@@ -475,47 +514,15 @@ impl<'a> LocalInterner<'a> {
             cache[slot] = (new_start, slen as u16, tag);
             return res;
         }
-        self.base.lookup(s)
+        self.base.lookup_with_hash(s, h32)
     }
 
     #[inline]
     pub fn intern(&mut self, s: &str) -> SymId {
         let sb = s.as_bytes();
         let slen = sb.len() as u32;
-        // Fast low-latency hash mixing prefix, middle, and suffix bytes + length.
-        let h = if slen >= 8 {
-            let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
-            let tail = u32::from_ne_bytes([
-                sb[(slen - 4) as usize],
-                sb[(slen - 3) as usize],
-                sb[(slen - 2) as usize],
-                sb[(slen - 1) as usize],
-            ]) as u64;
-            let mid = sb[(slen >> 1) as usize] as u64;
-            let x = (head << 32) ^ tail ^ (mid.wrapping_mul(0x9E37_79B9)) ^ (slen as u64);
-            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
-        } else if slen >= 4 {
-            let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
-            let tail = u32::from_ne_bytes([
-                sb[(slen - 4) as usize],
-                sb[(slen - 3) as usize],
-                sb[(slen - 2) as usize],
-                sb[(slen - 1) as usize],
-            ]) as u64;
-            let x = (head << 32) ^ tail ^ (slen as u64);
-            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
-        } else if slen == 3 {
-            let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | ((sb[2] as u64) << 16) | (3 << 24);
-            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
-        } else if slen == 2 {
-            let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | (2 << 24);
-            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
-        } else if slen == 1 {
-            sb[0] as usize
-        } else {
-            0
-        };
-        let h32 = h as u32;
+        let h32 = fast_ident_hash(sb);
+        let h = h32 as usize;
         let mut mini_slot = usize::MAX;
         let mut overflow_slot = 0usize;
         if !self.mini_overflow {
@@ -569,7 +576,7 @@ impl<'a> LocalInterner<'a> {
         }
         let start = self.buf.len() as u32;
         self.buf.push_str(s);
-        let id = if let Some(base_id) = self.lookup_base_cached(s, h) {
+        let id = if let Some(base_id) = self.lookup_base_cached(s, h32) {
             base_id
         } else {
             let lid = SymId(self.next_local);
@@ -700,11 +707,40 @@ impl SymInterner for LocalInterner<'_> {
 }
 
 #[inline]
-fn fx_hash_bytes(bytes: &[u8]) -> u32 {
-    let mut h = FxHasher::default();
-    h.write(bytes);
-    let v = h.finish();
-    (v ^ (v >> 32)) as u32
+fn fast_ident_hash(sb: &[u8]) -> u32 {
+    let slen = sb.len();
+    if slen >= 8 {
+        let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
+        let tail = u32::from_ne_bytes([
+            sb[slen - 4],
+            sb[slen - 3],
+            sb[slen - 2],
+            sb[slen - 1],
+        ]) as u64;
+        let mid = sb[slen >> 1] as u64;
+        let x = (head << 32) ^ tail ^ (mid.wrapping_mul(0x9E37_79B9)) ^ (slen as u64);
+        (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as u32
+    } else if slen >= 4 {
+        let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
+        let tail = u32::from_ne_bytes([
+            sb[slen - 4],
+            sb[slen - 3],
+            sb[slen - 2],
+            sb[slen - 1],
+        ]) as u64;
+        let x = (head << 32) ^ tail ^ (slen as u64);
+        (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as u32
+    } else if slen == 3 {
+        let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | ((sb[2] as u64) << 16) | (3 << 24);
+        (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as u32
+    } else if slen == 2 {
+        let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | (2 << 24);
+        (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as u32
+    } else if slen == 1 {
+        ((sb[0] as u64 | (1 << 24)).wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as u32
+    } else {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
