@@ -19869,6 +19869,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
             }
             ResolvedCall::ComAsRef { recv, .. } => self.lower_expr(recv),
+            ResolvedCall::ComIntoRaw { arg, .. } => self.lower_expr(arg),
+            ResolvedCall::ComFromRaw { arg, .. } => self.lower_expr(arg),
+            ResolvedCall::ObjcAsId { recv, .. } => self.lower_expr(recv),
+            ResolvedCall::ObjcIntoRaw { arg, .. } => self.lower_expr(arg),
+            ResolvedCall::ObjcFromRaw { arg, .. } => self.lower_expr(arg),
             ResolvedCall::ComPtr { field_expr, .. } => {
                 if let ExprKind::Field(base, _) = self.ast.expr(field_expr).kind
                     && let ResolvedField::StructField { offset, .. } =

@@ -1295,7 +1295,7 @@ fn main() -> i32:
         b = v.bounds()
         assert(b.size.w == 320.0 && b.size.h == 240.0)
         assert(v.window() is None)
-        raw_p = v as Ptr[u8]
+        raw_p = v.as_id() as Ptr[u8]
         assert((raw_p as u64) != 0)
         sum += (b.size.w as i32) + (b.size.h as i32)
         if true:
@@ -2198,5 +2198,294 @@ fn main() -> i32:
 "#,
         native_opts(),
         "ffi.extern.contracts",
+    );
+}
+
+#[test]
+fn com_and_objc_into_from_raw_and_dangling_escape_checks() {
+    // 1. Runtime round-trip for `Com[V].into_raw()` / `Com.from_raw(r)`:
+    //    `into_raw()` suppresses RAII Release at scope exit; `Com.from_raw(r)` runs it on drop.
+    let com_src = r#"
+const IID_UNK: [u8, 16] = uuid("00000000-0000-0000-C000-000000000046")
+const IID_RAW: [u8, 16] = uuid("44444444-5555-6666-7777-888888888888")
+
+@vtable(com, id(IID_UNK))
+vtable IUnk:
+    fn query_interface(p: ComRef[IUnk], iid: Ptr[[u8, 16]], out: mut Ptr[Ptr[void]]) -> i32
+    fn add_ref(p: ComRef[IUnk]) -> u32
+    fn release(p: ComRef[IUnk]) -> u32
+
+@vtable(com, id(IID_RAW))
+vtable IRawTest : IUnk:
+    fn get_val(p: ComRef[IRawTest]) -> i32
+
+@repr(c), com_drop(raw_com_drop)
+struct RawComObj:
+    vtbl: Vtbl[IRawTest]
+    @com_refs
+    refs: Atomic[u32]
+    val: i32
+    dropped: mut Ptr[i32]
+
+@com_fn(RawComObj.vtbl, IRawTest.get_val)
+fn raw_com_get_val(h: RawComObj) -> i32:
+    return h.val
+
+fn raw_com_drop(mut h: RawComObj):
+    unsafe:
+        h.dropped.write(h.dropped.read() + 1)
+
+fn main() -> i32:
+    mut drops: [i32, 1] = [0]
+    unsafe:
+        mut obj = RawComObj(
+            vtbl: uninit(),
+            refs: Atomic[u32](1),
+            val: 42,
+            dropped: drops.as_mut_slice().as_mut_ptr(),
+        )
+        Com.init(obj)
+        base = Com.ptr(obj.vtbl)
+        mut stashed: Option[ComRef[IRawTest]] = None
+        if Com.query[IRawTest](base) is Ok(owned):
+            assert(owned.get_val() == 42)
+            stashed = Some(owned.into_raw())
+        # Owner left scope via `into_raw()`, so refcount is still 2 (1 initial + 1 from query)
+        assert(drops[0] == 0)
+        assert(obj.refs.load(Ordering.Acquire) == 2)
+        if stashed is Some(r):
+            adopted = Com.from_raw(r)
+            assert(adopted.get_val() == 42)
+        # Dropping `adopted` released the queried ref (refcount 2 -> 1)
+        assert(obj.refs.load(Ordering.Acquire) == 1)
+        assert(drops[0] == 0)
+        # Adopting the initial ref and dropping it triggers `raw_com_drop`
+        if true:
+            _ = Com.from_raw(base)
+        assert(drops[0] == 1)
+    return 42 + drops[0]
+"#;
+    assert_eq!(run_jit_i32(com_src), 43);
+
+    // 2. Runtime round-trip for `Objc[T].as_id()` / `Objc[T].into_raw()` / `Objc.from_raw(id)` (macOS).
+    #[cfg(target_os = "macos")]
+    {
+        let objc_src = r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos), drop(objc_raw_drop_guard)
+struct ObjcRawDropGuard:
+    flag: Option[mut Ptr[i32]]
+
+@os(macos)
+fn objc_raw_drop_guard(mut g: ObjcRawDropGuard):
+    if g.flag is Some(f):
+        unsafe:
+            f.write(f.read() + 1)
+        g.flag = None
+
+@os(macos)
+struct ObjcRawIvar:
+    guard: ObjcRawDropGuard
+
+@os(macos), ivar(ObjcRawIvar)
+objc NeoRawTransferObj : NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NeoRawTransferObj]
+    @sel("init")
+    fn init(own v: Objc[NeoRawTransferObj]) -> Objc[NeoRawTransferObj]
+    @sel("setFlagPtr:")
+    fn set_flag_ptr(v: Id[NSObject], mut st: ObjcRawIvar, p: mut Ptr[i32]):
+        st.guard = ObjcRawDropGuard(flag: Some(p))
+
+@os(macos)
+fn main() -> i32:
+    mut drops: [i32, 1] = [0]
+    unsafe:
+        mut raw_slot: Option[mut Ptr[void]] = None
+        if true:
+            obj = NeoRawTransferObj.init(NeoRawTransferObj.alloc())
+            obj.set_flag_ptr(drops.as_mut_slice().as_mut_ptr())
+            raw_slot = Some(obj.into_raw() as mut Ptr[void])
+        # `into_raw()` transferred ownership out — object must still be alive!
+        assert(drops[0] == 0)
+        if raw_slot is Some(p):
+            adopted = Objc.from_raw(p as Id[NeoRawTransferObj])
+            assert((adopted.as_id() as u64) != 0)
+        # Dropping `adopted` runs `objc_release` -> `dealloc` -> `objc_raw_drop_guard`
+        assert(drops[0] == 1)
+    return drops[0]
+"#;
+        assert_eq!(run_jit_i32(objc_src), 1);
+    }
+
+    // 3. Direct `as` cast out of owning `Com[V]` or `Objc[T]` is rejected with actionable guidance.
+    expect_compile_err(
+        r#"
+const IID_UNK: [u8, 16] = uuid("00000000-0000-0000-C000-000000000046")
+@vtable(com, id(IID_UNK))
+vtable IUnk:
+    fn query_interface(p: ComRef[IUnk], iid: Ptr[[u8, 16]], out: mut Ptr[Ptr[void]]) -> i32
+    fn add_ref(p: ComRef[IUnk]) -> u32
+    fn release(p: ComRef[IUnk]) -> u32
+
+fn bad(own c: Com[IUnk]) -> ComRef[IUnk]:
+    unsafe:
+        return c as ComRef[IUnk]
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.ptr.quarantine",
+    );
+
+    expect_compile_err(
+        r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+fn bad() -> mut Ptr[void]:
+    unsafe:
+        o = NSObject.init(NSObject.alloc())
+        return o as mut Ptr[void]
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.ptr.quarantine",
+    );
+
+    // 4. Escaping borrowed handle via `return` from a local owning `Objc[T]` is rejected (`ffi.ptr.dangling`).
+    expect_compile_err(
+        r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+fn bad_return() -> Option[mut Ptr[void]]:
+    unsafe:
+        o = NSObject.init(NSObject.alloc())
+        raw = o.as_id() as mut Ptr[void]
+        return Some(raw)
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.ptr.dangling",
+    );
+
+    // 5. Escaping borrowed handle into a pointer-backed struct field while owning local drops is rejected (`ffi.ptr.dangling`).
+    expect_compile_err(
+        r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+struct Holder:
+    raw: Option[mut Ptr[void]] = None
+
+@os(macos)
+fn bad_store(h: mut Ptr[Holder]):
+    unsafe:
+        o = NSObject.init(NSObject.alloc())
+        h.raw = Some(o.as_id() as mut Ptr[void])
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.ptr.dangling",
+    );
+
+    // 6. Escaping borrowed handle when the owning local IS moved out before scope exit is allowed.
+    let moved_owner_ok_src = r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+struct OutBox:
+    raw: Option[Id[NSObject]] = None
+    owner: Option[Objc[NSObject]] = None
+
+@os(macos)
+fn ok_move_owner(out: mut Ptr[OutBox]):
+    unsafe:
+        o = NSObject.init(NSObject.alloc())
+        out.raw = Some(o.as_id())
+        out.owner = Some(o)
+
+fn main() -> i32:
+    return 0
+"#;
+    assert_eq!(run_jit_i32(moved_owner_ok_src), 0);
+
+    // 7. Using an owning handle after `.into_raw()` is rejected as use-after-move.
+    expect_compile_err(
+        r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+fn bad_uam():
+    unsafe:
+        o = NSObject.init(NSObject.alloc())
+        _ = o.into_raw()
+        _ = o.as_id()
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "mem.own.affine",
+    );
+
+    // 8. Calling `.into_raw()` or `.from_raw()` outside `unsafe:` is rejected (`ffi.ptr.quarantine`).
+    expect_compile_err(
+        r#"
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos)
+fn bad_safe(own o: Objc[NSObject]) -> Id[NSObject]:
+    return o.into_raw()
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.ptr.quarantine",
     );
 }

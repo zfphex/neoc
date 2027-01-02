@@ -931,7 +931,7 @@ fn _mac_create_on_main(raw: mut Ptr[void]):
             if NSString.string_with_utf8("public.file-url") is Some(file_url_type):
                 view.register_for_dragged_types(NSArray.array_with_object(file_url_type))
 
-            view_obj = view as Id[NSObject]
+            view_obj = view.as_id() as Id[NSObject]
             win.set_content_view(view_obj)
             win.set_delegate(Some(view_obj))
             win.set_accepts_mouse_moved_events(true)
@@ -1295,7 +1295,7 @@ fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (Plat
 fn _win_platform_native_handle(pw: PlatformWindow) -> Option[Ptr[u8]]:
     if pw.ns_view is Some(v):
         unsafe:
-            return Some(v as Ptr[u8])
+            return Some(v.as_id() as Ptr[u8])
     return None
 
 @os(macos)
@@ -1366,7 +1366,7 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
         if pw.ns_view is Some(v):
             unsafe:
                 mut args = MacPresentArgs(
-                    view: v as Id[NSView],
+                    view: v.as_id() as Id[NSView],
                     layer: pw.present_slot.layer,
                     shared: pw.present_slot.shared,
                     pixels: pw.fb.as_ptr(),
@@ -1422,7 +1422,7 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
 fn _win_platform_set_title(pw: PlatformWindow, title: str):
     if pw.ns_window is Some(win):
         unsafe:
-            args = Box(MacSetTitleArgs(win: win as Id[NSWindow], title: String.from(title))).into_raw()
+            args = Box(MacSetTitleArgs(win: win.as_id(), title: String.from(title))).into_raw()
             _mac_dispatch_main_async(_mac_set_title_on_main, args)
 
 @os(macos)

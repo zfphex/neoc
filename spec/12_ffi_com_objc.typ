@@ -46,14 +46,32 @@ UnsafeStmt :
     untrusted foreign buffers).
   - Owned single-value heap handoff (`b.into_raw() -> mut Ptr[T]`,
     `Box.from_raw(ptr: mut Ptr[T]) -> Box[T]`), raw heap allocation
-    (`heap_alloc(own val: T) -> mut Ptr[T]`, `heap_free(ptr: mut Ptr[T])`), and raw
+    (`heap_alloc(own val: T) -> mut Ptr[T]`, `heap_free(ptr: mut Ptr[T])`), raw
     `Shared[T]` ownership handoff across opaque C callbacks
     (`s.into_raw() -> Ptr[T]`,
     `Shared.from_raw(ptr: Ptr[T]) -> Shared[T]`,
-    `Shared.clone_raw(ptr: Ptr[T]) -> Shared[T]`).
+    `Shared.clone_raw(ptr: Ptr[T]) -> Shared[T]`), and raw COM / Objective-C ownership
+    handoff (`c.into_raw() -> ComRef[V]`, `Com.from_raw(r: ComRef[V]) -> Com[V]`,
+    `o.into_raw() -> Id[Tag]`, `Objc.from_raw(id: Id[Tag]) -> Objc[Tag]`).
+  - Direct `as` casts from owning `Com[V]` or `Objc[Tag]` handles to borrowed handles,
+    raw pointers, or integers are rejected at compile time; callers MUST explicitly choose
+    `.as_ref()` / `.as_id()` to borrow or `.into_raw()` to transfer ownership.
   - Invoking any foreign declaration (`extern:`, `vtable`, or `objc`) and allocating
     uninitialized `Copy` storage via `uninit()` (restricted to `Copy` types; emits no
     zero-initialization writes for stack aggregates).
+]
+
+#rule("ffi.ptr.dangling")[
+  Borrowed handles produced by `Objc[Tag].as_id()` or `Com[V].as_ref()` (including raw
+  pointers or `Option` / struct / tuple wrappers derived from them) MUST NOT outlive a
+  local owning handle that is released at scope exit:
+  - Returning a borrowed handle derived from a local owning `Objc[Tag]` / `Com[V]`, or
+    storing it into an outer binding or through a pointer / `mut` parameter while the
+    owning local remains live (unmoved) on exit from its declaring scope, is a
+    compile-time error (`ffi.ptr.dangling`).
+  - Moving the owning local out before scope exit (e.g., via `out.write(Some(owner))` or
+    returning `owner`) or transferring ownership explicitly with `.into_raw()` satisfies
+    the check.
 ]
 
 #rule("ffi.ptr.nonnull")[
@@ -319,7 +337,9 @@ VtableMember :
       `release` on scope exit when not moved. Cloning calls `add_ref`.
     - `ComRef[V]` is a borrowed `Copy`, `AbiSafe` handle with no `add_ref` or `release`
       calls. `Com[V]` implicitly borrows as `ComRef[V]` at call sites and converts via
-      `c.as_ref()` for `@repr(c)` C parameter structs (such as `ProcessData`).
+      `c.as_ref()` for `@repr(c)` C parameter structs (such as `ProcessData`). Inside
+      `unsafe:`, `c.into_raw() -> ComRef[V]` consumes `Com[V]` without calling `release`,
+      and `Com.from_raw(r: ComRef[V]) -> Com[V]` adopts an owned reference back into RAII.
     - Teardown order with dynamic libraries (`DynLib`) follows Neolang's LIFO field and
       local drop order (`mem.own.drop`): declaring `DynLib` before `Com[V]` fields ensures
       all COM interfaces are released before the library is unloaded.
@@ -476,8 +496,10 @@ ObjcMember :
   - *Subtyping and ownership:* `objc Child : Parent:` declares nominal subtyping so
     `Id[Child]` passes where `Id[Parent]` is expected. `Objc[Tag]` is an owned handle
     with `@drop(objc_release)`; `Id[Tag]` is a borrowed handle with zero retain/release
-    calls. Autorelease pools are provided by `std.objc` (`use objc` +
-    `with objc_autoreleasepool():`).
+    calls. `Objc[Tag]` implicitly borrows as `Id[Super]` at call sites, converts explicitly
+    via `o.as_id() -> Id[Tag]`, and inside `unsafe:` transfers RAII ownership via
+    `o.into_raw() -> Id[Tag]` and `Objc.from_raw(id: Id[Tag]) -> Objc[Tag]`. Autorelease
+    pools are provided by `std.objc` (`use objc` + `with objc_autoreleasepool():`).
 ]
 
 #rule("ffi.objc.subclass")[

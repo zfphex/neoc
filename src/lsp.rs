@@ -1308,6 +1308,8 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("Ptr.as_mut_slice", "unsafe fn mut Ptr[T].as_mut_slice(self, len: u64) -> mut [T]", "Creates a mutable slice of `len` elements starting at raw pointer `self`."),
     ("Ptr.as_str", "unsafe fn Ptr[u8].as_str(self, len: u64) -> str", "Forms a borrowed `str` from a raw UTF-8 pointer and byte length (`unsafe`)."),
     ("Box.from_raw", "unsafe fn Box.from_raw(p: mut Ptr[T]) -> Box[T]", "Reconstructs an owning `Box[T]` from a raw heap pointer previously returned by `Box.into_raw`."),
+    ("Com.from_raw", "unsafe fn Com.from_raw(r: ComRef[V]) -> Com[V]", "Adopts an owned COM interface reference previously released from RAII via `Com[V].into_raw`."),
+    ("Objc.from_raw", "unsafe fn Objc.from_raw(id: Id[T]) -> Objc[T]", "Adopts an owned Objective-C object reference previously released from RAII via `Objc[T].into_raw`."),
     ("sin", "fn sin(x: f64 | f32) -> f64 | f32", "Computes the sine of `x` in radians."),
     ("cos", "fn cos(x: f64 | f32) -> f64 | f32", "Computes the cosine of `x` in radians."),
     ("tan", "fn tan(x: f64 | f32) -> f64 | f32", "Computes the tangent of `x` in radians."),
@@ -2070,6 +2072,26 @@ fn hover_from_resolved_call(
         ResolvedCall::ComAsRef { vtable_ty, .. } => {
             let v = index.format_type(Some(typed), vtable_ty);
             Some(format!("```neolang\nfn Com[{v}].as_ref(self) -> ComRef[{v}]\n```"))
+        }
+        ResolvedCall::ComIntoRaw { vtable_ty, .. } => {
+            let v = index.format_type(Some(typed), vtable_ty);
+            Some(format!("```neolang\nunsafe fn Com[{v}].into_raw(own self) -> ComRef[{v}]\n```"))
+        }
+        ResolvedCall::ComFromRaw { vtable_ty, .. } => {
+            let v = index.format_type(Some(typed), vtable_ty);
+            Some(format!("```neolang\nunsafe fn Com.from_raw(r: ComRef[{v}]) -> Com[{v}]\n```"))
+        }
+        ResolvedCall::ObjcAsId { cls_ty, .. } => {
+            let c = index.format_type(Some(typed), cls_ty);
+            Some(format!("```neolang\nfn Objc[{c}].as_id(self) -> Id[{c}]\n```"))
+        }
+        ResolvedCall::ObjcIntoRaw { cls_ty, .. } => {
+            let c = index.format_type(Some(typed), cls_ty);
+            Some(format!("```neolang\nunsafe fn Objc[{c}].into_raw(own self) -> Id[{c}]\n```"))
+        }
+        ResolvedCall::ObjcFromRaw { cls_ty, .. } => {
+            let c = index.format_type(Some(typed), cls_ty);
+            Some(format!("```neolang\nunsafe fn Objc.from_raw(id: Id[{c}]) -> Objc[{c}]\n```"))
         }
         ResolvedCall::ComQuery { target_vtable, .. } => {
             let v = index.format_type(Some(typed), target_vtable);
