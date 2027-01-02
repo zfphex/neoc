@@ -64,10 +64,13 @@ UnsafeStmt :
     compile-time error both inside and outside `unsafe:`; nullable pointers MUST use
     `Option[Ptr[T]]` with `None`.
   - Non-null pointer fields and `Box[T]` fields cannot be zero-initialized via `..default`.
-  - Inside `unsafe:`, `CStr` provides `c.len() -> u64` (NUL-terminated byte length) and
-    `c.as_str() -> str` (borrowed UTF-8 byte slice covering `c[0..c.len()]`; the caller MUST
+  - Inside `unsafe:`, `CStr` provides `c.len() -> u64` (NUL-terminated byte length),
+    `c.as_bytes() -> [u8]` (borrowed byte slice covering `c[0..c.len()]`), and
+    `c.as_str() -> str` (borrowed UTF-8 slice covering `c[0..c.len()]`; the caller MUST
     guarantee the bytes before NUL are valid UTF-8, or validate with
-    `str.from_utf8((c as Ptr[u8]).as_slice(c.len()))`).
+    `str.from_utf8(c.as_bytes())`), and `WStr` provides `w.len() -> u64` (NUL-terminated
+    UTF-16 code-unit length) and `w.as_slice() -> [u16]` (borrowed slice covering
+    `w[0..w.len()]`).
   - Non-zero integer-to-pointer casts (such as Win32 pseudo-handles `(-4 as i64) as Ptr[void]`
     or `(32512 as u64) as Ptr[u16]`) remain permitted inside `unsafe:`.
 ]
@@ -304,7 +307,8 @@ VtableMember :
   - *COM mode (`@vtable(com, id(<const [u8, 16]>), ...)`):* Both `Com[V]` and `ComRef[V]`
     are 8-byte non-null pointers to a vtable pointer (`obj -> vtbl -> fn[slot]`):
     - `id(...)` accepts any compile-time `[u8, 16]` constant, including plain byte arrays
-      or the $O(1)$ compile-time intrinsic `uuid("...")` (canonical RFC 4122 big-endian).
+      or the $O(1)$ compile-time intrinsics `uuid("...")` (canonical RFC 4122 big-endian)
+      and `guid("...")` (mixed-endian Microsoft GUID layout: `u32 LE, u16 LE, u16 LE, [u8, 8] BE`).
     - A root COM `vtable` defaults to the active target platform's native IID byte order
       (`iid_order(ms)` on Windows, `iid_order(be)` on macOS and Linux) and MAY explicitly
       override it with `iid_order(be)` or `iid_order(ms)` (mixed-endian Microsoft GUID
@@ -333,6 +337,9 @@ VtableMember :
 
 #rule("ffi.vtable.query")[
   Capability queries are typed by target `vtable`:
+  - `Com.iid[Target]() -> [u8, 16]` returns the compile-time platform-ordered 16-byte COM
+    IID for a COM `vtable` declaring `id(...)` (safe in the `native` profile without
+    `unsafe:`).
   - `Com.query[Target](src: ComRef[Base]) -> Result[Com[Target], i32]` invokes
     `query_interface` with `Target`'s compile-time `id` (`[u8, 16]`) and returns an owned
     `Com[Target]` on `0`.

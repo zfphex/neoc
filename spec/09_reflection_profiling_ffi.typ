@@ -92,7 +92,7 @@ ProfileStmt :
   or via UFCS (`x.cos()`, `x.clamp(0.0, 1.0)`):
   - Transcendental & rounding intrinsics: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
     `atan2`, `sqrt`, `pow`, `exp`, `log`, `log10`, `floor`, `ceil`, `round`, `trunc`, and
-    multi-return `sincos(x) -> (T, T)` (preserving `f32 -> f32` or `f64 -> f64`).
+    multi-return `sincos(x) -> (T, T)` (all preserving `f32 -> f32` or `f64 -> f64` natively).
   - Polymorphic numeric intrinsics: `min`, `max`, `abs`, `clamp`, `fma`, `lerp`, and `sign`.
   - Bit-scan & popcount intrinsics (`expr.bit.intrinsics`): `ctz`, `clz`, and `popcnt`
     (callable as `ctz(x)` or `x.ctz()`).
@@ -189,13 +189,51 @@ TestAttr :
 
 #rule("std.str")[
   The standard `str` module (`use str`, pure safe Neolang, available in both `sandbox` and
-  `native` profiles) provides zero-allocation string helpers and `enum ParseError: i32`
-  (`Empty`, `Invalid`, `Overflow`):
-  - `split_once(s: str, sep: str) -> Option[(str, str)] from s`: splits `s` on the first
-    occurrence of `sep`, returning `Option.None` if `sep` is empty or not found.
-  - `parse_i32(s: str) -> Result[i32, ParseError]` and
-    `parse_f32(s: str) -> Result[f32, ParseError]`: strict decimal number parsing (rejecting
-    empty input, trailing characters, and `i32` overflow).
+  `native` profiles) provides string search, parsing, UTF-8/UTF-16 conversion, in-place
+  editing, hex codecs, and `enum ParseError: i32` (`Empty`, `Invalid`, `Overflow`):
+  - *Search & splitting:* `str.split_once(s: str, sep: str) -> Option[(str, str)] from s`
+    (splits `s` on the first occurrence of `sep`, returning `Option.None` if `sep` is empty
+    or not found), `str.contains(hay: str, needle: str) -> bool`, and
+    `str.ends_with_ignore_ascii_case(s: str, suffix: str) -> bool`.
+  - *Decimal parsing:* `str.parse_i32(s: str) -> Result[i32, ParseError]` and
+    `str.parse_f32(s: str) -> Result[f32, ParseError]` (strict parsing rejecting empty
+    input, trailing characters, and `i32` overflow).
+  - *`String` editing:* `String.remove_range(mut s: String, lo: u64, hi: u64)`,
+    `String.replace_range(mut s: String, lo: u64, hi: u64, part: str) -> u64`,
+    `String.insert_str(mut s: String, pos: u64, part: str) -> u64`, and
+    `String.insert_char(mut s: String, pos: u64, c: char) -> u64` (clamping byte indices
+    and returning the updated byte cursor).
+  - *UTF-8, UTF-16 & NUL-delimited buffers:* `bytes_until_nul(buf: [u8]) -> [u8] from buf`,
+    `utf16_until_nul(buf: [u16]) -> [u16] from buf`,
+    `String.from_utf8_lossy(bytes: [u8]) -> String`,
+    `String.from_utf16(units: [u16]) -> Option[String]`,
+    `String.from_utf16_lossy(units: [u16]) -> String`,
+    `char.encode_utf16(c: char, mut dst: mut [u16]) -> u64`,
+    `str.encode_utf16(s: str, mut dst: mut [u16]) -> u64`, and
+    `str.to_utf16(s: str) -> Vec[u16]`.
+  - *Hexadecimal codecs:* `hex_encode_upper(bytes: [u8]) -> String` and
+    `hex_decode(s: str, mut out: mut [u8]) -> bool` (case-insensitive decode into a
+    pre-sized destination slice of length `s.len() / 2`).
+]
+
+=== Packed Bits & Endian Byte Helpers (`std/packed.neo`)
+
+#rule("std.packed")[
+  The standard `packed` module (`use packed`, pure safe Neolang, available in both
+  `sandbox` and `native` profiles) provides `@inline` packed-byte arithmetic, IEEE-754 bit
+  casts, and explicit little/big-endian byte-slice codecs:
+  - *Packed-byte blending:* `@simd type Halfwords = [u16, 2]`,
+    `mul_wide_bytes(a: u32, b: u32) -> u32`, `round_pack_bytes(even: u32, odd: u32) -> u32`,
+    and `mix_bytes(a: u32, b: u32, weights: u32) -> u32`.
+  - *IEEE-754 float bit casts:* `f32.to_bits(v: f32) -> u32`,
+    `f32.from_bits(bits: u32) -> f32`, `f64.to_bits(v: f64) -> u64`, and
+    `f64.from_bits(bits: u64) -> f64` (zero-overhead `reinterpret` bitcasts).
+  - *Explicit endian loads, stores & appends:* `read_u16_le` / `read_u32_le` / `read_u64_le`
+    and `read_u16_be` / `read_u32_be` / `read_u64_be` (`(b: [u8], off: u64) -> u16|u32|u64`),
+    `write_u16_le` / `write_u32_le` / `write_u64_le` and `write_u16_be` / `write_u32_be` /
+    `write_u64_be` (`(mut b: mut [u8], off: u64, v: u16|u32|u64)`), and `push_u16_le` /
+    `push_u32_le` / `push_u64_le` and `push_u16_be` / `push_u32_be` / `push_u64_be`
+    (`(mut out: Vec[u8], v: u16|u32|u64)`).
 ]
 
 === Compiler Codegen Inspector (`neoc inspect`, `neoc asm`, `neoc audit`)
