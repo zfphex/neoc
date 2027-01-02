@@ -420,6 +420,17 @@ fn is_gpu_math_runtime(rt: RuntimeFn) -> bool {
             | RuntimeFn::MathExp
             | RuntimeFn::MathLog
             | RuntimeFn::MathLog10
+            | RuntimeFn::MathSinf
+            | RuntimeFn::MathCosf
+            | RuntimeFn::MathTanf
+            | RuntimeFn::MathAsinf
+            | RuntimeFn::MathAcosf
+            | RuntimeFn::MathAtanf
+            | RuntimeFn::MathAtan2f
+            | RuntimeFn::MathPowf
+            | RuntimeFn::MathExpf
+            | RuntimeFn::MathLogf
+            | RuntimeFn::MathLog10f
     )
 }
 
@@ -1391,22 +1402,22 @@ fn emit_entry_fn(
 
 fn runtime_math_msl_name(rt: RuntimeFn) -> &'static str {
     match rt {
-        RuntimeFn::MathSin => "sin",
-        RuntimeFn::MathCos => "cos",
-        RuntimeFn::MathTan => "tan",
-        RuntimeFn::MathAsin => "asin",
-        RuntimeFn::MathAcos => "acos",
-        RuntimeFn::MathAtan => "atan",
-        RuntimeFn::MathAtan2 => "atan2",
+        RuntimeFn::MathSin | RuntimeFn::MathSinf => "sin",
+        RuntimeFn::MathCos | RuntimeFn::MathCosf => "cos",
+        RuntimeFn::MathTan | RuntimeFn::MathTanf => "tan",
+        RuntimeFn::MathAsin | RuntimeFn::MathAsinf => "asin",
+        RuntimeFn::MathAcos | RuntimeFn::MathAcosf => "acos",
+        RuntimeFn::MathAtan | RuntimeFn::MathAtanf => "atan",
+        RuntimeFn::MathAtan2 | RuntimeFn::MathAtan2f => "atan2",
         RuntimeFn::MathSqrt => "sqrt",
-        RuntimeFn::MathPow => "pow",
+        RuntimeFn::MathPow | RuntimeFn::MathPowf => "pow",
         RuntimeFn::MathFloor => "floor",
         RuntimeFn::MathCeil => "ceil",
         RuntimeFn::MathRound => "round",
         RuntimeFn::MathTrunc => "trunc",
-        RuntimeFn::MathExp => "exp",
-        RuntimeFn::MathLog => "log",
-        RuntimeFn::MathLog10 => "log10",
+        RuntimeFn::MathExp | RuntimeFn::MathExpf => "exp",
+        RuntimeFn::MathLog | RuntimeFn::MathLogf => "log",
+        RuntimeFn::MathLog10 | RuntimeFn::MathLog10f => "log10",
         _ => "sin",
     }
 }

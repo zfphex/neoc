@@ -83,6 +83,17 @@ unsafe extern "C" {
     fn exp(x: f64) -> f64;
     fn log(x: f64) -> f64;
     fn log10(x: f64) -> f64;
+    fn sinf(x: f32) -> f32;
+    fn cosf(x: f32) -> f32;
+    fn tanf(x: f32) -> f32;
+    fn asinf(x: f32) -> f32;
+    fn acosf(x: f32) -> f32;
+    fn atanf(x: f32) -> f32;
+    fn atan2f(y: f32, x: f32) -> f32;
+    fn powf(x: f32, y: f32) -> f32;
+    fn expf(x: f32) -> f32;
+    fn logf(x: f32) -> f32;
+    fn log10f(x: f32) -> f32;
 }
 
 macro_rules! define_runtime_fns {
@@ -360,6 +371,17 @@ define_runtime_fns! {
     MathExp             => exp,
     MathLog             => log,
     MathLog10           => log10,
+    MathSinf            => sinf,
+    MathCosf            => cosf,
+    MathTanf            => tanf,
+    MathAsinf           => asinf,
+    MathAcosf           => acosf,
+    MathAtanf           => atanf,
+    MathAtan2f          => atan2f,
+    MathPowf            => powf,
+    MathExpf            => expf,
+    MathLogf            => logf,
+    MathLog10f          => log10f,
 
     // Traps & Assertions
     TrapBounds          => rt_trap_bounds,

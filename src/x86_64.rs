@@ -1873,6 +1873,134 @@ pub fn emit_x64_with_mode(
                     }
                 }
             }
+            if cfg.addr_folding && cur_ii + 3 < range.end {
+                // Pattern A: `Add(base, const_i32) + Shl/Mul(idx, 2|4|8) + Add(add0, shl) + Mem`
+                // -> single `[base + idx*scale + (offset + const_i32)]` (struct-field array indexing).
+                let mut folded_4 = false;
+                if let Op::Add(a0, b0) = inst.op
+                    && inst.dst != ValueId::NONE
+                    && use_counts[inst.dst.0 as usize] == 1
+                {
+                    let base_disp = if let Some(c) = const_int_of(func, b0)
+                        && let Ok(c32) = i32::try_from(c)
+                        && func.val_ty(a0) == IrType::Ptr
+                    {
+                        Some((a0, c32))
+                    } else if let Some(c) = const_int_of(func, a0)
+                        && let Ok(c32) = i32::try_from(c)
+                        && func.val_ty(b0) == IrType::Ptr
+                    {
+                        Some((b0, c32))
+                    } else {
+                        None
+                    };
+                    if let Some((base, extra_disp)) = base_disp {
+                        let i1 = func.insts[cur_ii + 1];
+                        let shl_info = match i1.op {
+                            Op::Shl(a, b)
+                                if i1.dst != ValueId::NONE
+                                    && use_counts[i1.dst.0 as usize] == 1 =>
+                            {
+                                match const_int_of(func, b) {
+                                    Some(1) => Some((a, 2u8)),
+                                    Some(2) => Some((a, 4u8)),
+                                    Some(3) => Some((a, 8u8)),
+                                    _ => None,
+                                }
+                            }
+                            Op::Mul(a, b)
+                                if i1.dst != ValueId::NONE
+                                    && use_counts[i1.dst.0 as usize] == 1 =>
+                            {
+                                match (const_int_of(func, a), const_int_of(func, b)) {
+                                    (_, Some(2)) => Some((a, 2u8)),
+                                    (_, Some(4)) => Some((a, 4u8)),
+                                    (_, Some(8)) => Some((a, 8u8)),
+                                    (Some(2), _) => Some((b, 2u8)),
+                                    (Some(4), _) => Some((b, 4u8)),
+                                    (Some(8), _) => Some((b, 8u8)),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((idx, scale)) = shl_info {
+                            let i2 = func.insts[cur_ii + 2];
+                            let add2_ok = if let Op::Add(a2, b2) = i2.op
+                                && i2.dst != ValueId::NONE
+                                && use_counts[i2.dst.0 as usize] == 1
+                            {
+                                (a2 == inst.dst && b2 == i1.dst)
+                                    || (b2 == inst.dst && a2 == i1.dst)
+                            } else {
+                                false
+                            };
+                            if add2_ok {
+                                let i3 = func.insts[cur_ii + 3];
+                                let mem_off = match i3.op {
+                                    Op::Load { ptr, offset }
+                                    | Op::LoadMeta { ptr, offset }
+                                    | Op::VolatileLoad { ptr, offset }
+                                    | Op::VLoad { ptr, offset }
+                                        if ptr == i2.dst =>
+                                    {
+                                        Some(offset)
+                                    }
+                                    Op::Store { ptr, offset, val }
+                                    | Op::VolatileStore { ptr, offset, val }
+                                    | Op::VStore { ptr, offset, val }
+                                        if ptr == i2.dst && val != i2.dst =>
+                                    {
+                                        Some(offset)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(off0) = mem_off
+                                    && off0.checked_add(extra_disp).is_some()
+                                    && const_int_of(func, base).is_none()
+                                    && const_int_of(func, idx).is_none()
+                                    && let (Loc::Reg(rb), Loc::Reg(ri)) =
+                                        (cur_locs[base.0 as usize], cur_locs[idx.0 as usize])
+                                {
+                                    let gb = Gpr(rb.0);
+                                    let gi = Gpr(ri.0);
+                                    if gi != Gpr::RSP && func.val_ty(idx).is_64() {
+                                        let mem_ii = cur_ii + 3;
+                                        if buf.inspect_enabled() {
+                                            let (sp, orig) =
+                                                func.inst_meta.get(mem_ii).copied().unwrap_or((
+                                                    crate::span::Span::DUMMY,
+                                                    crate::link::OriginTag::UserWork,
+                                                ));
+                                            buf.set_inspect_ctx(mem_ii as u32, sp, orig);
+                                        }
+                                        ii = cur_ii + 4;
+                                        emit_x64_inst(
+                                            func,
+                                            target,
+                                            cur_locs,
+                                            has_v256,
+                                            has_fma,
+                                            frame,
+                                            cfg,
+                                            aot,
+                                            i3,
+                                            Some((gb, gi, scale, extra_disp)),
+                                            &mut scratch.tmp_copies,
+                                            &mut scratch.resolved,
+                                            buf,
+                                        );
+                                        folded_4 = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if folded_4 {
+                    continue;
+                }
+            }
             if cfg.addr_folding && cur_ii + 2 < range.end {
                 let shl_info = match inst.op {
                     Op::Shl(a, b)
@@ -1923,12 +2051,21 @@ pub fn emit_x64_with_mode(
                         let ptr_matches = matches!(
                             i2.op,
                             Op::Load { ptr, .. }
-                                | Op::Store { ptr, .. }
+                                | Op::LoadMeta { ptr, .. }
+                                | Op::VolatileLoad { ptr, .. }
                                 | Op::VLoad { ptr, .. }
-                                | Op::VStore { ptr, .. }
                                 if ptr == i1.dst
+                        ) || matches!(
+                            i2.op,
+                            Op::Store { ptr, val, .. }
+                                | Op::VolatileStore { ptr, val, .. }
+                                | Op::VStore { ptr, val, .. }
+                                if ptr == i1.dst && val != i1.dst
                         );
-                        if ptr_matches {
+                        if ptr_matches
+                            && const_int_of(func, base).is_none()
+                            && const_int_of(func, idx).is_none()
+                        {
                             if let (Loc::Reg(rb), Loc::Reg(ri)) =
                                 (cur_locs[base.0 as usize], cur_locs[idx.0 as usize])
                             {
@@ -1955,13 +2092,153 @@ pub fn emit_x64_with_mode(
                                         cfg,
                                         aot,
                                         i2,
-                                        Some((gb, gi, scale)),
+                                        Some((gb, gi, scale, 0)),
                                         &mut scratch.tmp_copies,
                                         &mut scratch.resolved,
                                         buf,
                                     );
                                     continue;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            if cfg.addr_folding && cur_ii + 1 < range.end {
+                // Pattern C: `Add(a, b) + Mem` -> `[a + b + offset]` (folds CSE'd shifts & byte offsets).
+                if let Op::Add(a, b) = inst.op
+                    && inst.dst != ValueId::NONE
+                    && use_counts[inst.dst.0 as usize] == 1
+                    && const_int_of(func, a).is_none()
+                    && const_int_of(func, b).is_none()
+                    && func.val_ty(a).is_64()
+                    && func.val_ty(b).is_64()
+                    && let (Loc::Reg(ra), Loc::Reg(rb)) =
+                        (cur_locs[a.0 as usize], cur_locs[b.0 as usize])
+                {
+                    let ga = Gpr(ra.0);
+                    let gb_raw = Gpr(rb.0);
+                    let (gb, gi) = if gb_raw == Gpr::RSP {
+                        (gb_raw, ga)
+                    } else {
+                        (ga, gb_raw)
+                    };
+                    if gi != Gpr::RSP {
+                        let i1 = func.insts[cur_ii + 1];
+                        let ptr_matches = matches!(
+                            i1.op,
+                            Op::Load { ptr, .. }
+                                | Op::LoadMeta { ptr, .. }
+                                | Op::VolatileLoad { ptr, .. }
+                                | Op::VLoad { ptr, .. }
+                                if ptr == inst.dst
+                        ) || matches!(
+                            i1.op,
+                            Op::Store { ptr, val, .. }
+                                | Op::VolatileStore { ptr, val, .. }
+                                | Op::VStore { ptr, val, .. }
+                                if ptr == inst.dst && val != inst.dst
+                        );
+                        if ptr_matches {
+                            let mem_ii = cur_ii + 1;
+                            if buf.inspect_enabled() {
+                                let (sp, orig) =
+                                    func.inst_meta.get(mem_ii).copied().unwrap_or((
+                                        crate::span::Span::DUMMY,
+                                        crate::link::OriginTag::UserWork,
+                                    ));
+                                buf.set_inspect_ctx(mem_ii as u32, sp, orig);
+                            }
+                            ii = cur_ii + 2;
+                            emit_x64_inst(
+                                func,
+                                target,
+                                cur_locs,
+                                has_v256,
+                                has_fma,
+                                frame,
+                                cfg,
+                                aot,
+                                i1,
+                                Some((gb, gi, 1, 0)),
+                                &mut scratch.tmp_copies,
+                                &mut scratch.resolved,
+                                buf,
+                            );
+                            continue;
+                        }
+                        // Pattern C2: `Add(a, b) + pure FP ALU + Store { ptr: add.dst }`
+                        // (e.g. `re[i0] = ur + tr`): FP ALU writes only XMM, so `a`/`b` stay intact.
+                        if cur_ii + 2 < range.end
+                            && matches!(
+                                i1.op,
+                                Op::FAdd(..)
+                                    | Op::FSub(..)
+                                    | Op::FMul(..)
+                                    | Op::FDiv(..)
+                                    | Op::FNeg(..)
+                                    | Op::FAbs(..)
+                                    | Op::FSqrt(..)
+                            )
+                            && i1.dst != ValueId::NONE
+                            && matches!(cur_locs[i1.dst.0 as usize], Loc::Reg(_))
+                        {
+                            let i2 = func.insts[cur_ii + 2];
+                            let store_matches = matches!(
+                                i2.op,
+                                Op::Store { ptr, val, .. }
+                                    | Op::VolatileStore { ptr, val, .. }
+                                    if ptr == inst.dst && val != inst.dst
+                            );
+                            if store_matches {
+                                if buf.inspect_enabled() {
+                                    let (sp, orig) =
+                                        func.inst_meta.get(cur_ii + 1).copied().unwrap_or((
+                                            crate::span::Span::DUMMY,
+                                            crate::link::OriginTag::UserWork,
+                                        ));
+                                    buf.set_inspect_ctx((cur_ii + 1) as u32, sp, orig);
+                                }
+                                emit_x64_inst(
+                                    func,
+                                    target,
+                                    cur_locs,
+                                    has_v256,
+                                    has_fma,
+                                    frame,
+                                    cfg,
+                                    aot,
+                                    i1,
+                                    None,
+                                    &mut scratch.tmp_copies,
+                                    &mut scratch.resolved,
+                                    buf,
+                                );
+                                if buf.inspect_enabled() {
+                                    let (sp, orig) =
+                                        func.inst_meta.get(cur_ii + 2).copied().unwrap_or((
+                                            crate::span::Span::DUMMY,
+                                            crate::link::OriginTag::UserWork,
+                                        ));
+                                    buf.set_inspect_ctx((cur_ii + 2) as u32, sp, orig);
+                                }
+                                ii = cur_ii + 3;
+                                emit_x64_inst(
+                                    func,
+                                    target,
+                                    cur_locs,
+                                    has_v256,
+                                    has_fma,
+                                    frame,
+                                    cfg,
+                                    aot,
+                                    i2,
+                                    Some((gb, gi, 1, 0)),
+                                    &mut scratch.tmp_copies,
+                                    &mut scratch.resolved,
+                                    buf,
+                                );
+                                continue;
                             }
                         }
                     }
@@ -2916,7 +3193,7 @@ fn emit_x64_inst(
     cfg: &OptConfig,
     aot: bool,
     inst: Inst,
-    sib: Option<(Gpr, Gpr, u8)>,
+    sib: Option<(Gpr, Gpr, u8, i32)>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -3640,8 +3917,8 @@ fn emit_x64_inst(
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::Load { ptr, offset } | Op::LoadMeta { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
-            let mem = if let Some((gb, gi, sc)) = sib {
-                Mem::sib(gb, gi, sc, offset)
+            let mem = if let Some((gb, gi, sc, disp)) = sib {
+                Mem::sib(gb, gi, sc, offset.wrapping_add(disp))
             } else {
                 let rp = x64_load_gp(locs[ptr.0 as usize], XS0, true, frame, buf);
                 Mem::base_disp(rp, offset)
@@ -3673,8 +3950,8 @@ fn emit_x64_inst(
             }
         }
         Op::Store { ptr, offset, val } | Op::VolatileStore { ptr, offset, val } => {
-            let mem = if let Some((gb, gi, sc)) = sib {
-                Mem::sib(gb, gi, sc, offset)
+            let mem = if let Some((gb, gi, sc, disp)) = sib {
+                Mem::sib(gb, gi, sc, offset.wrapping_add(disp))
             } else {
                 let rp = x64_load_gp(locs[ptr.0 as usize], XS0, true, frame, buf);
                 Mem::base_disp(rp, offset)
@@ -3733,6 +4010,16 @@ fn emit_x64_inst(
                         e.movups_load(XFS0, Mem::base_disp(XS1, off));
                         e.movups_store(Mem::base_disp(XS0, off), XFS0);
                         off += 16;
+                    }
+                    while off + 8 <= sz {
+                        e.load_fp(true, XFS0, Mem::base_disp(XS1, off));
+                        e.store_fp(true, Mem::base_disp(XS0, off), XFS0);
+                        off += 8;
+                    }
+                    if off + 4 <= sz {
+                        e.load_fp(false, XFS0, Mem::base_disp(XS1, off));
+                        e.store_fp(false, Mem::base_disp(XS0, off), XFS0);
+                        off += 4;
                     }
                 }
                 if off < sz {
@@ -3906,8 +4193,8 @@ fn emit_x64_inst(
             }
         }
         Op::VLoad { ptr, offset } => {
-            let mem = if let Some((gb, gi, sc)) = sib {
-                Mem::sib(gb, gi, sc, offset)
+            let mem = if let Some((gb, gi, sc, disp)) = sib {
+                Mem::sib(gb, gi, sc, offset.wrapping_add(disp))
             } else {
                 let rp = x64_load_gp(locs[ptr.0 as usize], XS0, true, frame, buf);
                 Mem::base_disp(rp, offset)
@@ -3926,8 +4213,8 @@ fn emit_x64_inst(
             }
         }
         Op::VStore { ptr, offset, val } => {
-            let mem = if let Some((gb, gi, sc)) = sib {
-                Mem::sib(gb, gi, sc, offset)
+            let mem = if let Some((gb, gi, sc, disp)) = sib {
+                Mem::sib(gb, gi, sc, offset.wrapping_add(disp))
             } else {
                 let rp = x64_load_gp(locs[ptr.0 as usize], XS0, true, frame, buf);
                 Mem::base_disp(rp, offset)

@@ -2075,6 +2075,10 @@ fn hover_from_resolved_call(
             let v = index.format_type(Some(typed), target_vtable);
             Some(format!("```neolang\nunsafe fn Com.query[{v}](src) -> Result[Com[{v}], i32]\n```"))
         }
+        ResolvedCall::ComIid { target_vtable } => {
+            let v = index.format_type(Some(typed), target_vtable);
+            Some(format!("```neolang\nfn Com.iid[{v}]() -> [u8, 16]\n```\nReturns the platform-ordered 16-byte COM IID for `{v}`."))
+        }
         ResolvedCall::ExtQuery { target_vtable, .. } => {
             let v = index.format_type(Some(typed), target_vtable);
             Some(format!("```neolang\nunsafe fn Com.ext_query[{v}](src) -> Option[Ptr[{v}]]\n```"))
@@ -2159,6 +2163,11 @@ fn hover_from_resolved_call(
         ResolvedCall::CStrMethod { op, .. } => Some(match op {
             crate::sema::CStrOp::Len => "```neolang\nunsafe fn CStr.len(self) -> u64\n```".into(),
             crate::sema::CStrOp::AsStr => "```neolang\nunsafe fn CStr.as_str(self) -> str\n```".into(),
+            crate::sema::CStrOp::AsBytes => "```neolang\nunsafe fn CStr.as_bytes(self) -> [u8]\n```".into(),
+        }),
+        ResolvedCall::WStrMethod { op, .. } => Some(match op {
+            crate::sema::WStrOp::Len => "```neolang\nunsafe fn WStr.len(self) -> u64\n```".into(),
+            crate::sema::WStrOp::AsSlice => "```neolang\nunsafe fn WStr.as_slice(self) -> [u16]\n```".into(),
         }),
         ResolvedCall::HeapAlloc { elem_ty, .. } => {
             let t = index.format_type(Some(typed), elem_ty);

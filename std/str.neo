@@ -122,3 +122,271 @@ fn String.insert_char(mut s: String, pos: u64, c: char) -> u64:
             out.push_str(raw[a..n])
     s = out
     return new_pos
+
+fn bytes_until_nul(buf: [u8]) -> [u8] from buf:
+    mut n: u64 = 0
+    loop n < buf.len():
+        if buf[n] == 0:
+            break
+        n += 1
+    return buf[(0 as u64)..n]
+
+fn utf16_until_nul(buf: [u16]) -> [u16] from buf:
+    mut n: u64 = 0
+    loop n < buf.len():
+        if buf[n] == 0:
+            break
+        n += 1
+    return buf[(0 as u64)..n]
+
+fn String.from_utf8_lossy(bytes: [u8]) -> String:
+    if str.from_utf8(bytes) is Ok(s):
+        return String.from(s)
+    mut out = Vec[u8]()
+    out.reserve(bytes.len())
+    n = bytes.len()
+    mut i: u64 = 0
+    loop i < n:
+        b0 = bytes[i]
+        if b0 < 0x80:
+            out.push(b0)
+            i += 1
+        else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n && (bytes[i + 1] & 0xC0) == 0x80:
+            out.push(b0)
+            out.push(bytes[i + 1])
+            i += 2
+        else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80:
+            b1 = bytes[i + 1]
+            valid3 = !((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))
+            if valid3:
+                out.push(b0)
+                out.push(b1)
+                out.push(bytes[i + 2])
+                i += 3
+            else:
+                out.push(0xEF)
+                out.push(0xBF)
+                out.push(0xBD)
+                i += 1
+        else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80:
+            b1 = bytes[i + 1]
+            valid4 = !((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90))
+            if valid4:
+                out.push(b0)
+                out.push(b1)
+                out.push(bytes[i + 2])
+                out.push(bytes[i + 3])
+                i += 4
+            else:
+                out.push(0xEF)
+                out.push(0xBF)
+                out.push(0xBD)
+                i += 1
+        else:
+            out.push(0xEF)
+            out.push(0xBF)
+            out.push(0xBD)
+            i += 1
+    return match String.from_utf8(out):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn String.from_utf16_lossy(units: [u16]) -> String:
+    mut out = Vec[u8]()
+    out.reserve(units.len() * 2)
+    n = units.len()
+    mut i: u64 = 0
+    loop i < n:
+        u = units[i] as u32
+        mut cp: u32 = 0xFFFD
+        if u < 0xD800 || u > 0xDFFF:
+            cp = u
+            i += 1
+        else if u <= 0xDBFF && i + 1 < n:
+            lo = units[i + 1] as u32
+            if lo >= 0xDC00 && lo <= 0xDFFF:
+                cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+        if cp < 0x80:
+            out.push(cp as u8)
+        else if cp < 0x800:
+            out.push((0xC0 | (cp >> 6)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+        else if cp < 0x10000:
+            out.push((0xE0 | (cp >> 12)) as u8)
+            out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+        else:
+            out.push((0xF0 | (cp >> 18)) as u8)
+            out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+            out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+    return match String.from_utf8(out):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn String.from_utf16(units: [u16]) -> Option[String]:
+    mut out = Vec[u8]()
+    out.reserve(units.len() * 2)
+    n = units.len()
+    mut i: u64 = 0
+    loop i < n:
+        u = units[i] as u32
+        mut cp: u32 = 0
+        if u < 0xD800 || u > 0xDFFF:
+            cp = u
+            i += 1
+        else if u <= 0xDBFF && i + 1 < n:
+            lo = units[i + 1] as u32
+            if lo >= 0xDC00 && lo <= 0xDFFF:
+                cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                i += 2
+            else:
+                return Option.None
+        else:
+            return Option.None
+        if cp < 0x80:
+            out.push(cp as u8)
+        else if cp < 0x800:
+            out.push((0xC0 | (cp >> 6)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+        else if cp < 0x10000:
+            out.push((0xE0 | (cp >> 12)) as u8)
+            out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+        else:
+            out.push((0xF0 | (cp >> 18)) as u8)
+            out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+            out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            out.push((0x80 | (cp & 0x3F)) as u8)
+    return match String.from_utf8(out):
+        Result.Ok(s): Option.Some(s)
+        Result.Err(_): Option.None
+
+fn char.encode_utf16(c: char, mut dst: mut [u16]) -> u64:
+    v = c as u32
+    if v < 0x10000:
+        if dst.len() < 1:
+            return 0
+        dst[0] = v as u16
+        return 1
+    if dst.len() < 2:
+        return 0
+    u = v - 0x10000
+    dst[0] = (0xD800 + (u >> 10)) as u16
+    dst[1] = (0xDC00 + (u & 0x3FF)) as u16
+    return 2
+
+fn str.encode_utf16(s: str, mut dst: mut [u16]) -> u64:
+    bs = s.as_bytes()
+    n = bs.len()
+    cap = dst.len()
+    mut i: u64 = 0
+    mut wi: u64 = 0
+    loop i < n:
+        b0 = bs[i] as u32
+        mut cp: u32 = b0
+        if b0 < 0x80:
+            i += 1
+        else if (b0 & 0xE0) == 0xC0 && i + 1 < n:
+            cp = ((b0 & 0x1F) << 6) | ((bs[i + 1] as u32) & 0x3F)
+            i += 2
+        else if (b0 & 0xF0) == 0xE0 && i + 2 < n:
+            cp = ((b0 & 0x0F) << 12) | (((bs[i + 1] as u32) & 0x3F) << 6) | ((bs[i + 2] as u32) & 0x3F)
+            i += 3
+        else if (b0 & 0xF8) == 0xF0 && i + 3 < n:
+            cp = ((b0 & 0x07) << 18) | (((bs[i + 1] as u32) & 0x3F) << 12) | (((bs[i + 2] as u32) & 0x3F) << 6) | ((bs[i + 3] as u32) & 0x3F)
+            i += 4
+        else:
+            cp = 0xFFFD
+            i += 1
+        if cp < 0x10000:
+            if wi >= cap:
+                break
+            dst[wi] = cp as u16
+            wi += 1
+        else:
+            if wi + 1 >= cap:
+                break
+            u = cp - 0x10000
+            dst[wi] = (0xD800 + (u >> 10)) as u16
+            dst[wi + 1] = (0xDC00 + (u & 0x3FF)) as u16
+            wi += 2
+    return wi
+
+fn str.to_utf16(s: str) -> Vec[u16]:
+    mut out = Vec[u16]()
+    out.resize(s.len(), 0)
+    mut written: u64 = 0
+    with mut out.as_mut_slice() as dst:
+        written = s.encode_utf16(dst)
+    out.resize(written, 0)
+    return out
+
+fn str.contains(hay: str, needle: str) -> bool:
+    nb = needle.as_bytes()
+    if nb.len() == 0:
+        return true
+    hb = hay.as_bytes()
+    if hb.len() < nb.len():
+        return false
+    limit = hb.len() - nb.len() + 1
+    loop i in (0 as u64)..limit:
+        mut ok = true
+        loop j in (0 as u64)..nb.len():
+            if hb[i + j] != nb[j]:
+                ok = false
+                break
+        if ok:
+            return true
+    return false
+
+fn str.ends_with_ignore_ascii_case(s: str, suffix: str) -> bool:
+    if suffix.len() > s.len():
+        return false
+    start = s.len() - suffix.len()
+    return s[start..s.len()].eq_ignore_ascii_case(suffix)
+
+fn hex_encode_upper(bytes: [u8]) -> String:
+    hex = "0123456789ABCDEF"
+    mut out = Vec[u8]()
+    out.reserve(bytes.len() * 2)
+    loop i in (0 as u64)..bytes.len():
+        b = bytes[i] as u64
+        out.push(hex[(b >> 4) & 15])
+        out.push(hex[b & 15])
+    return match String.from_utf8(out):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn hex_decode(s: str, mut out: mut [u8]) -> bool:
+    if s.len() != out.len() * 2:
+        return false
+    bs = s.as_bytes()
+    loop i in (0 as u64)..out.len():
+        h = bs[i * 2]
+        l = bs[i * 2 + 1]
+        hi: i32 = if h >= b'0' && h <= b'9':
+            (h - b'0') as i32
+        else if h >= b'a' && h <= b'f':
+            (h - b'a') as i32 + 10
+        else if h >= b'A' && h <= b'F':
+            (h - b'A') as i32 + 10
+        else:
+            -1
+        lo: i32 = if l >= b'0' && l <= b'9':
+            (l - b'0') as i32
+        else if l >= b'a' && l <= b'f':
+            (l - b'a') as i32 + 10
+        else if l >= b'A' && l <= b'F':
+            (l - b'A') as i32 + 10
+        else:
+            -1
+        if hi < 0 || lo < 0:
+            return false
+        out[i] = ((hi << 4) | lo) as u8
+    return true

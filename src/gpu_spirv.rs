@@ -4598,21 +4598,21 @@ fn swizzle_index(b: u8) -> Option<usize> {
 #[inline(always)]
 fn runtime_math_glsl_op(rt: RuntimeFn) -> u32 {
     match rt {
-        RuntimeFn::MathSin => GLSL_SIN,
-        RuntimeFn::MathCos => GLSL_COS,
-        RuntimeFn::MathTan => GLSL_TAN,
-        RuntimeFn::MathAsin => GLSL_ASIN,
-        RuntimeFn::MathAcos => GLSL_ACOS,
-        RuntimeFn::MathAtan => GLSL_ATAN,
-        RuntimeFn::MathAtan2 => GLSL_ATAN2,
+        RuntimeFn::MathSin | RuntimeFn::MathSinf => GLSL_SIN,
+        RuntimeFn::MathCos | RuntimeFn::MathCosf => GLSL_COS,
+        RuntimeFn::MathTan | RuntimeFn::MathTanf => GLSL_TAN,
+        RuntimeFn::MathAsin | RuntimeFn::MathAsinf => GLSL_ASIN,
+        RuntimeFn::MathAcos | RuntimeFn::MathAcosf => GLSL_ACOS,
+        RuntimeFn::MathAtan | RuntimeFn::MathAtanf => GLSL_ATAN,
+        RuntimeFn::MathAtan2 | RuntimeFn::MathAtan2f => GLSL_ATAN2,
         RuntimeFn::MathSqrt => GLSL_SQRT,
-        RuntimeFn::MathPow => GLSL_POW,
+        RuntimeFn::MathPow | RuntimeFn::MathPowf => GLSL_POW,
         RuntimeFn::MathFloor => GLSL_FLOOR,
         RuntimeFn::MathCeil => GLSL_CEIL,
         RuntimeFn::MathRound => GLSL_ROUND,
         RuntimeFn::MathTrunc => GLSL_TRUNC,
-        RuntimeFn::MathExp => GLSL_EXP,
-        RuntimeFn::MathLog => GLSL_LOG,
+        RuntimeFn::MathExp | RuntimeFn::MathExpf => GLSL_EXP,
+        RuntimeFn::MathLog | RuntimeFn::MathLogf => GLSL_LOG,
         _ => GLSL_SIN,
     }
 }

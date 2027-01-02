@@ -196,7 +196,7 @@ pub struct OptScratch {
     pub is_acyclic: bool,
 
     dom_dfs: Vec<(u32, u8)>,
-    scope_marks: Vec<(u32, u32, u32, u32, u32, u32, u16, u16, u16, u16)>,
+    scope_marks: Vec<(u32, u32, u32, u32, u32, u32, u32, u32, u32, u16)>,
     block_state: Vec<u8>,
 
     hoist_insts: Vec<Inst>,
@@ -1857,7 +1857,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 Op::Store { ptr, .. }
                                 | Op::VStore { ptr, .. }
                                 | Op::VStreamStore { ptr, .. }
-                                | Op::VTruncStore { ptr, .. } => Some(ptr),
+                                | Op::VTruncStore { ptr, .. }
+                                | Op::Memcpy { dst: ptr, .. } => Some(ptr),
                                 _ => None,
                             };
                             if let Some(mut p) = store_ptr {
@@ -1869,7 +1870,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                     }
                                     let di = func.insts[d as usize];
                                     match di.op {
-                                        Op::LoadMeta { ptr: ep, offset: 0 }
+                                        Op::LoadMeta { ptr: ep, .. }
                                             if di.ty == IrType::Ptr =>
                                         {
                                             from_data_load = if ep.0 < 64 {
@@ -1966,11 +1967,18 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                 }
             }
-            if !multi_ext
-                && preheader != u32::MAX
-                && matches!(func.blocks[preheader as usize].term, Term::Br { target, .. } if target.0 == lp.header)
-            {
-                scratch.loop_preheader[lp_idx] = preheader;
+            if !multi_ext && preheader != u32::MAX {
+                match func.blocks[preheader as usize].term {
+                    Term::Br { target, .. } if target.0 == lp.header => {
+                        scratch.loop_preheader[lp_idx] = preheader;
+                    }
+                    Term::BrIf { then_bb, else_bb, .. }
+                        if then_bb.0 == lp.header || else_bb.0 == lp.header =>
+                    {
+                        scratch.loop_preheader[lp_idx] = preheader | 0x8000_0000;
+                    }
+                    _ => {}
+                }
             }
 
             if func.blocks[hdr].params_len == 0 {
@@ -2239,10 +2247,10 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         scratch.block_state.resize(nblocks, 0);
     }
 
-    let mut mem_entries = [MemEntry::EMPTY; 16];
-    let mut mem_live: u16 = 0;
-    let mut mem_slot_mask: u16 = 0;
-    let mut mem_meta_mask: u16 = 0;
+    let mut mem_entries = [MemEntry::EMPTY; 32];
+    let mut mem_live: u32 = 0;
+    let mut mem_slot_mask: u32 = 0;
+    let mut mem_meta_mask: u32 = 0;
 
     let mut any_replaced = false;
     let mut cfg_simplified = false;
@@ -2410,7 +2418,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     if (scratch.slot_state[s] & SLOT_SINGLE_WRITE) == 0
                         || scratch.slot_write_bb[s] == bi_u32
                     {
-                        keep_slots &= !(1u16 << mi);
+                        keep_slots &= !(1u32 << mi);
                     }
                 }
                 mem_live &= keep_slots | keep_non_slot;
@@ -2653,7 +2661,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     } else {
                         u32::MAX
                     };
-                    let mut store_meta_hdr = ValueId::NONE;
+                    let mut store_from_ep_meta = false;
                     if slot == u32::MAX && (mem_live & mem_meta_mask) != 0 {
                         let mut p = base;
                         for _ in 0..4 {
@@ -2666,8 +2674,17 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 break;
                             };
                             match pi.op {
-                                Op::LoadMeta { ptr: hdr, offset: 0 } if pi.ty == IrType::Ptr => {
-                                    store_meta_hdr = scratch.repl[hdr.0 as usize];
+                                Op::LoadMeta { ptr: hdr, .. } if pi.ty == IrType::Ptr => {
+                                    let ep = scratch.repl[hdr.0 as usize];
+                                    store_from_ep_meta = if ep.0 < 64 {
+                                        (entry_param_mask & (1u64 << ep.0)) != 0
+                                    } else if !entry_params_all_low {
+                                        func.blocks[0]
+                                            .params_range()
+                                            .any(|pi| func.block_params[pi] == ep)
+                                    } else {
+                                        false
+                                    };
                                     break;
                                 }
                                 Op::Copy(x) => p = x,
@@ -2696,16 +2713,16 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         } else if base == e.base {
                             (off as i64) < (e.offset as i64 + e.size as i64)
                                 && (e.offset as i64) < (off as i64 + sz as i64)
-                        } else if (mem_meta_mask & (1u16 << mi)) != 0 {
-                            slot == u32::MAX && store_meta_hdr != scratch.repl[e.base.0 as usize]
+                        } else if (mem_meta_mask & (1u32 << mi)) != 0 {
+                            slot == u32::MAX && !store_from_ep_meta
                         } else {
                             e.slot == u32::MAX && slot == u32::MAX
                         };
                         if alias {
-                            mem_live &= !(1u16 << mi);
+                            mem_live &= !(1u32 << mi);
                         }
                     }
-                    if sz > 0 && (do_cse || slot != u32::MAX) && mem_live != u16::MAX {
+                    if sz > 0 && (do_cse || slot != u32::MAX) && mem_live != u32::MAX {
                         let mi = (!mem_live).trailing_zeros() as usize;
                         if track_scope {
                             scratch.mem_undo.push((mi as u8, mem_entries[mi]));
@@ -2718,13 +2735,13 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             size: sz,
                             val,
                         };
-                        mem_live |= 1u16 << mi;
+                        mem_live |= 1u32 << mi;
                         if slot != u32::MAX {
-                            mem_slot_mask |= 1u16 << mi;
+                            mem_slot_mask |= 1u32 << mi;
                         } else {
-                            mem_slot_mask &= !(1u16 << mi);
+                            mem_slot_mask &= !(1u32 << mi);
                         }
-                        mem_meta_mask &= !(1u16 << mi);
+                        mem_meta_mask &= !(1u32 << mi);
                     }
                 }
                 func.insts[ii] = inst;
@@ -2744,9 +2761,10 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     mem_live &= mem_slot_mask;
                 } else if let Op::VStore { ptr, .. }
                     | Op::VStreamStore { ptr, .. }
-                    | Op::VTruncStore { ptr, .. } = inst.op
+                    | Op::VTruncStore { ptr, .. }
+                    | Op::Memcpy { dst: ptr, .. } = inst.op
                 {
-                    let mut keep_meta = 0u16;
+                    let mut keep_meta = 0u32;
                     if (mem_live & mem_meta_mask) != 0 {
                         let is_non_esc_slot = any_non_escaping_slot
                             && scratch.val_kind[ptr.0 as usize] == VK_SLOT_ADDR
@@ -2756,7 +2774,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         if is_non_esc_slot {
                             keep_meta = mem_meta_mask;
                         } else {
-                            let mut vstore_hdr = ValueId::NONE;
+                            let mut vstore_from_ep = false;
                             let mut p = ptr;
                             for _ in 0..4 {
                                 let Some(pi) = get_def_inst(
@@ -2768,10 +2786,19 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                     break;
                                 };
                                 match pi.op {
-                                    Op::LoadMeta { ptr: hdr, offset: 0 }
+                                    Op::LoadMeta { ptr: hdr, .. }
                                         if pi.ty == IrType::Ptr =>
                                     {
-                                        vstore_hdr = scratch.repl[hdr.0 as usize];
+                                        let ep = scratch.repl[hdr.0 as usize];
+                                        vstore_from_ep = if ep.0 < 64 {
+                                            (entry_param_mask & (1u64 << ep.0)) != 0
+                                        } else if !entry_params_all_low {
+                                            func.blocks[0]
+                                                .params_range()
+                                                .any(|pi| func.block_params[pi] == ep)
+                                        } else {
+                                            false
+                                        };
                                         break;
                                     }
                                     Op::Copy(x) => p = x,
@@ -2787,15 +2814,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                     _ => break,
                                 }
                             }
-                            if vstore_hdr != ValueId::NONE {
-                                let mut m = mem_live & mem_meta_mask;
-                                while m != 0 {
-                                    let mi = m.trailing_zeros() as usize;
-                                    m &= m - 1;
-                                    if scratch.repl[mem_entries[mi].base.0 as usize] == vstore_hdr {
-                                        keep_meta |= 1u16 << mi;
-                                    }
-                                }
+                            if vstore_from_ep {
+                                keep_meta = mem_meta_mask;
                             }
                         }
                     }
@@ -2862,7 +2882,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 if slot != u32::MAX {
                     scratch.slot_state[slot as usize] |= SLOT_HAS_LIVE_LOAD;
                 }
-                if do_cse && mem_live != u16::MAX {
+                if do_cse && mem_live != u32::MAX {
                     let sz = scalar_mem_bytes(ty);
                     if sz > 0 {
                         let mi = (!mem_live).trailing_zeros() as usize;
@@ -2877,12 +2897,12 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             size: sz,
                             val: dst,
                         };
-                        mem_live |= 1u16 << mi;
+                        mem_live |= 1u32 << mi;
                         if slot != u32::MAX {
-                            mem_slot_mask |= 1u16 << mi;
-                            mem_meta_mask &= !(1u16 << mi);
+                            mem_slot_mask |= 1u32 << mi;
+                            mem_meta_mask &= !(1u32 << mi);
                         } else {
-                            mem_slot_mask &= !(1u16 << mi);
+                            mem_slot_mask &= !(1u32 << mi);
                             // Structural `LoadMeta` from an entry parameter header only.
                             let base_is_ep = if base.0 < 64 {
                                 (entry_param_mask & (1u64 << base.0)) != 0
@@ -2894,10 +2914,63 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 false
                             };
                             if is_meta_load && base_is_ep {
-                                mem_meta_mask |= 1u16 << mi;
+                                mem_meta_mask |= 1u32 << mi;
                             } else {
-                                mem_meta_mask &= !(1u16 << mi);
+                                mem_meta_mask &= !(1u32 << mi);
                             }
+                        }
+                    }
+                }
+                // Hoist loop-invariant `LoadMeta` from an entry parameter header when the loop
+                // has no calls and no non-element stores (e.g. `re.ptr`/`re.len`/`im.ptr`/`im.len`).
+                if is_meta_load && slot == u32::MAX && has_loops && cur_loop != 0 {
+                    let base_is_ep = if base.0 < 64 {
+                        (entry_param_mask & (1u64 << base.0)) != 0
+                    } else if !entry_params_all_low {
+                        func.blocks[0]
+                            .params_range()
+                            .any(|pi| func.block_params[pi] == base)
+                    } else {
+                        false
+                    };
+                    if base_is_ep {
+                        let mut target_lp = 0usize;
+                        let mut lp_i = cur_loop;
+                        while lp_i != 0 {
+                            let pre = scratch.loop_preheader[lp_i];
+                            if pre == u32::MAX
+                                || (pre & 0x8000_0000) != 0
+                                || scratch.loop_has_call[lp_i] != 0
+                                || (scratch.loop_mem_effects[lp_i] & (1u64 << 62)) != 0
+                                || scratch.loop_hoist_count[lp_i] >= 6
+                            {
+                                break;
+                            }
+                            target_lp = lp_i;
+                            lp_i = scratch.loop_forest.loops[lp_i].parent as usize;
+                        }
+                        if target_lp != 0 {
+                            let pre = scratch.loop_preheader[target_lp] as usize;
+                            scratch.loop_hoist_count[target_lp] += 1;
+                            let h_idx = scratch.hoist_insts.len() as u32;
+                            scratch.hoist_insts.push(inst);
+                            if has_meta {
+                                scratch.hoist_meta.push(func.inst_meta[ii]);
+                            }
+                            scratch.hoist_next.push(u32::MAX);
+                            if scratch.hoist_head[pre] == u32::MAX {
+                                scratch.hoist_head[pre] = h_idx;
+                            } else {
+                                scratch.hoist_next[scratch.hoist_tail[pre] as usize] = h_idx;
+                            }
+                            scratch.hoist_tail[pre] = h_idx;
+                            func.insts[ii].op = Op::Nop;
+                            func.insts[ii].dst = ValueId::NONE;
+                            func.val_def[d] = h_idx | HOIST_DEF_BIT;
+                            scratch.val_def_lpos[d] = scratch.loop_forest.block_lpos[pre];
+                            any_nop = true;
+                            add_inst_uses(func, inst, &mut scratch.use_counts);
+                            continue;
                         }
                     }
                 }
@@ -3616,6 +3689,13 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     Op::FDiv(a, b) | Op::VDiv(a, b) | Op::VPermuteU8 { lut: a, idx: b, .. } => {
                         Some((a, b))
                     }
+                    Op::Add(a, b)
+                        if ty == IrType::Ptr
+                            && (scratch.val_kind[a.0 as usize] == VK_INT
+                                || scratch.val_kind[b.0 as usize] == VK_INT) =>
+                    {
+                        Some((a, b))
+                    }
                     _ => None,
                 };
                 if let Some((ha, hb)) = hoist_ops {
@@ -3627,6 +3707,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         if pre == u32::MAX
                             || scratch.loop_has_call[lp_i] != 0
                             || scratch.loop_hoist_count[lp_i] >= 6
+                            || ((pre & 0x8000_0000) != 0
+                                && !matches!(inst.op, Op::VSplat(_) | Op::ConstFloat(_)))
                         {
                             break;
                         }
@@ -3651,8 +3733,23 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 false
                             }
                         } else {
-                            !lp.contains_lpos(scratch.val_def_lpos[ha.0 as usize])
-                                && !lp.contains_lpos(scratch.val_def_lpos[hb.0 as usize])
+                            let a_inv = !lp.contains_lpos(scratch.val_def_lpos[ha.0 as usize]);
+                            let b_inv = !lp.contains_lpos(scratch.val_def_lpos[hb.0 as usize]);
+                            if a_inv && b_inv {
+                                true
+                            } else if matches!(inst.op, Op::Add(..)) && a_inv && !b_inv
+                                && scratch.val_kind[hb.0 as usize] == VK_INT
+                            {
+                                hoist_splat_const = hb;
+                                true
+                            } else if matches!(inst.op, Op::Add(..)) && b_inv && !a_inv
+                                && scratch.val_kind[ha.0 as usize] == VK_INT
+                            {
+                                hoist_splat_const = ha;
+                                true
+                            } else {
+                                false
+                            }
                         };
                         if !inv {
                             break;
@@ -3661,7 +3758,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         lp_i = lp.parent as usize;
                     }
                     if target_lp != 0 {
-                        let pre = scratch.loop_preheader[target_lp] as usize;
+                        let pre = (scratch.loop_preheader[target_lp] & 0x7FFF_FFFF) as usize;
                         if let Op::ConstFloat(bits) = inst.op {
                             let mut hi = scratch.hoist_head[pre];
                             let mut dup = ValueId::NONE;

@@ -1223,7 +1223,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 76] = [
+        let builtin_call_names: [&str; 77] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -1234,7 +1234,7 @@ impl ProgramIndex {
             "Some", "Ok", "Err",
             "select", "splat", "uninit", "simd_stream_fence",
             "ctz", "clz", "popcnt",
-            "uuid",
+            "uuid", "guid",
             "volatile_copy", "try_fault",
             "cpu_relax", "heap_alloc", "heap_free",
             "Box", "swap",
@@ -1249,7 +1249,7 @@ impl ProgramIndex {
             "String", "str", "char", "Task", "Option", "Result", "gpu", "Region",
             "Box", "Shared", "Atomic", "Com", "Objc",
         ];
-        let mut call_syms = [SymId::INVALID; 76];
+        let mut call_syms = [SymId::INVALID; 77];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
@@ -2048,6 +2048,11 @@ impl ProgramIndex {
             ResolvedCall::CStrMethod { op, .. } => Some(match op {
                 CStrOp::Len => "unsafe fn CStr.len(self) -> u64".to_string(),
                 CStrOp::AsStr => "unsafe fn CStr.as_str(self) -> str".to_string(),
+                CStrOp::AsBytes => "unsafe fn CStr.as_bytes(self) -> [u8]".to_string(),
+            }),
+            ResolvedCall::WStrMethod { op, .. } => Some(match op {
+                WStrOp::Len => "unsafe fn WStr.len(self) -> u64".to_string(),
+                WStrOp::AsSlice => "unsafe fn WStr.as_slice(self) -> [u16]".to_string(),
             }),
             ResolvedCall::MemSwap { elem_ty, .. } => {
                 let t = fmt(elem_ty);
@@ -8421,19 +8426,23 @@ fn eval_const_expr_with_src(
     expected: Option<TypeId>,
     local_consts: &FxHashMap<SymId, ConstVal>,
 ) -> Option<(TypeId, ConstVal)> {
-    // Fast O(1) compile-time `uuid("...")` intrinsic (`ffi.vtable.layout`).
+    // Fast O(1) compile-time `uuid("...")` (RFC 4122 BE) and `guid("...")` (MS mixed-endian) intrinsics.
     if let Some(full_src) = src
         && let ExprKind::Call { callee, args, spread: None } = ast.expr(eid).kind
         && let ExprKind::Ident(sym) = ast.expr(callee).kind
-        && index.interner.resolve(sym) == "uuid"
+        && matches!(index.interner.resolve(sym), "uuid" | "guid")
     {
+        let is_guid = index.interner.resolve(sym) == "guid";
         let call_args = &ast.call_args[args.as_usize()];
         if call_args.len() == 1
             && let ExprKind::Str(sp) = ast.expr(call_args[0].expr).kind
         {
             let raw = &full_src[sp.start as usize..sp.end as usize];
             let s = crate::lexer::unescape_string_literal(raw);
-            if let Some(bytes) = parse_uuid_str(&s) {
+            if let Some(mut bytes) = parse_uuid_str(&s) {
+                if is_guid {
+                    bytes = swizzle_ms_guid(bytes);
+                }
                 let agg_idx = index.const_aggregates.len() as u32;
                 index
                     .const_aggregates
@@ -10443,6 +10452,13 @@ pub enum StrOp {
 pub enum CStrOp {
     Len,
     AsStr,
+    AsBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WStrOp {
+    Len,
+    AsSlice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10575,6 +10591,10 @@ pub enum ResolvedCall {
         recv: ExprId,
         op: CStrOp,
     },
+    WStrMethod {
+        recv: ExprId,
+        op: WStrOp,
+    },
     HeapAlloc {
         val: ExprId,
         elem_ty: TypeId,
@@ -10594,6 +10614,9 @@ pub enum ResolvedCall {
     },
     ComQuery {
         src: ExprId,
+        target_vtable: TypeId,
+    },
+    ComIid {
         target_vtable: TypeId,
     },
     ExtQuery {
@@ -23199,14 +23222,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             && let ExprKind::Field(recv, msym) = self.ast.expr(base).kind
         {
             let mname = self.interner.resolve_sym(msym);
-            if (mname == "query" || mname == "ext_query")
+            if (mname == "query" || mname == "ext_query" || mname == "iid")
                 && let ExprKind::Ident(rsym) = self.ast.expr(recv).kind
                 && self.interner.resolve_sym(rsym) == "Com"
                 && self.lookup_local(rsym).is_none()
             {
-                let is_ext = mname == "ext_query";
-                let label = if is_ext { "`Com.ext_query`" } else { "`Com.query`" };
-                self.require_native(span, label, true);
                 let target_ty = match self.ast.expr(n_expr).kind {
                     ExprKind::Ident(sym) => self
                         .index
@@ -23214,6 +23234,49 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         .unwrap_or(TypeId::ERROR),
                     _ => self.index.reinterpret_target(self.ast, n_expr).unwrap_or(TypeId::ERROR),
                 };
+                if mname == "iid" {
+                    self.require_native(span, "`Com.iid`", false);
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "ffi.vtable.query",
+                            "`Com.iid[Target]()` expects 0 arguments",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    if target_ty == TypeId::ERROR {
+                        self.diags.error(
+                            self.ast.expr(n_expr).span,
+                            "ffi.vtable.query",
+                            "`Com.iid` requires a valid target `vtable` type",
+                        );
+                    } else {
+                        match &self.tmeta(target_ty).kind {
+                            TypeKind::Vtable(vm) if vm.mode == VtableMode::Com && vm.iid_bytes.is_some() => {}
+                            _ => {
+                                let t_s = self.fmt_ty(target_ty);
+                                self.diags.error(
+                                    span,
+                                    "ffi.vtable.query",
+                                    format!("`Com.iid[{t_s}]` requires a COM `vtable` with an `id(...)`"),
+                                );
+                            }
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComIid {
+                        target_vtable: target_ty,
+                    };
+                    return self.intern_local_cached(
+                        CompositeKey::Array(TypeId::U8, 16),
+                        TypeKind::Array { elem: TypeId::U8, len: 16 },
+                        16,
+                        1,
+                        true,
+                    );
+                }
+                let is_ext = mname == "ext_query";
+                let label = if is_ext { "`Com.ext_query`" } else { "`Com.query`" };
+                self.require_native(span, label, true);
                 if arg_list.len() != 1 {
                     self.diags.error(
                         span,
@@ -24771,6 +24834,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TripleReader(TypeId),
                 Ptr(TypeId, bool),
                 CStr,
+                WStr,
                 Com(TypeId),
                 ComRef(TypeId),
                 ObjcHandle(TypeId),
@@ -24868,6 +24932,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::TripleReader(c) => RecvKind::TripleReader(*c),
                 TypeKind::Ptr { elem, is_mut } => RecvKind::Ptr(*elem, *is_mut),
                 TypeKind::CStr => RecvKind::CStr,
+                TypeKind::WStr => RecvKind::WStr,
                 TypeKind::Com(v) => RecvKind::Com(*v),
                 TypeKind::TrampolineSlot(fp_ty) => RecvKind::TrampolineSlot(*fp_ty),
                 TypeKind::ComRef(v) => RecvKind::ComRef(*v),
@@ -25812,14 +25877,37 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 RecvKind::CStr => match mname {
-                    "len" | "as_str" => {
-                        let is_len = mname == "len";
-                        let op = if is_len { CStrOp::Len } else { CStrOp::AsStr };
-                        self.require_native(span, if is_len { "`CStr.len()`" } else { "`CStr.as_str()`" }, true);
+                    "len" | "as_str" | "as_bytes" => {
+                        let (op, label) = match mname {
+                            "len" => (CStrOp::Len, "`CStr.len()`"),
+                            "as_str" => (CStrOp::AsStr, "`CStr.as_str()`"),
+                            _ => (CStrOp::AsBytes, "`CStr.as_bytes()`"),
+                        };
+                        self.require_native(span, label, true);
                         let call = ResolvedCall::CStrMethod { recv: base, op };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
-                        return if is_len { TypeId::U64 } else { TypeId::STR };
+                        return match op {
+                            CStrOp::Len => TypeId::U64,
+                            CStrOp::AsStr => TypeId::STR,
+                            CStrOp::AsBytes => self.intern_local_slice(TypeId::U8, false),
+                        };
+                    }
+                    _ => {}
+                },
+                RecvKind::WStr => match mname {
+                    "len" | "as_slice" => {
+                        let is_len = mname == "len";
+                        let op = if is_len { WStrOp::Len } else { WStrOp::AsSlice };
+                        self.require_native(span, if is_len { "`WStr.len()`" } else { "`WStr.as_slice()`" }, true);
+                        let call = ResolvedCall::WStrMethod { recv: base, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return if is_len {
+                            TypeId::U64
+                        } else {
+                            self.intern_local_slice(TypeId::U16, false)
+                        };
                     }
                     _ => {}
                 },

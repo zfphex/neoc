@@ -4643,38 +4643,34 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
                     if let Some(x_expr) = sincos_expr {
                         let xv = self.lower_expr(x_expr);
-                        let x64 = self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64);
-                        let r1 = self.ir.push_args(&[x64]);
+                        let x_is_f32 = self.typed.expr_types[x_expr.0 as usize] == TypeId::F32;
+                        let (x_arg, arg_ir, sin_rt, cos_rt) = if x_is_f32 {
+                            (
+                                self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F32),
+                                IrType::F32,
+                                RuntimeFn::MathSinf,
+                                RuntimeFn::MathCosf,
+                            )
+                        } else {
+                            (
+                                self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64),
+                                IrType::F64,
+                                RuntimeFn::MathSin,
+                                RuntimeFn::MathCos,
+                            )
+                        };
+                        let r1 = self.ir.push_args(&[x_arg]);
                         let sv = self.ir.push_inst(
                             self.cur_bb,
-                            IrType::F64,
-                            Op::CallRuntime {
-                                func: RuntimeFn::MathSin,
-                                args: r1,
-                            },
+                            arg_ir,
+                            Op::CallRuntime { func: sin_rt, args: r1 },
                         );
-                        let r2 = self.ir.push_args(&[x64]);
+                        let r2 = self.ir.push_args(&[x_arg]);
                         let cv = self.ir.push_inst(
                             self.cur_bb,
-                            IrType::F64,
-                            Op::CallRuntime {
-                                func: RuntimeFn::MathCos,
-                                args: r2,
-                            },
+                            arg_ir,
+                            Op::CallRuntime { func: cos_rt, args: r2 },
                         );
-                        let x_is_f32 = self.typed.expr_types[x_expr.0 as usize] == TypeId::F32;
-                        let sv = if x_is_f32 {
-                            self.ir
-                                .push_inst(self.cur_bb, IrType::F32, Op::FloatCast(sv))
-                        } else {
-                            sv
-                        };
-                        let cv = if x_is_f32 {
-                            self.ir
-                                .push_inst(self.cur_bb, IrType::F32, Op::FloatCast(cv))
-                        } else {
-                            cv
-                        };
                         let sc_ty = if x_is_f32 { TypeId::F32 } else { TypeId::F64 };
                         rhs_stack[0] = (sv, sc_ty);
                         rhs_stack[1] = (cv, sc_ty);
@@ -9120,33 +9116,59 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
         let cond_cleanup_depth = self.cleanups.len();
         if let Some(cond_expr) = cond {
-            let cv = self.lower_expr(cond_expr);
-            let vm = self.vals_buf.len();
-            for i in mut_mark..mut_end {
-                let lid = self.mutated_buf[i];
-                self.vals_buf.push(self.local_vals[lid.0 as usize]);
-                if self.is_cursor_local(lid) {
-                    self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+            // Short-circuit `&&` / `||` in loop conditions when the condition is pure
+            // (no calls, cleanups, or `is` pattern bindings): turns 13-insn `setcc/movzx`
+            // chains in `loop d.remaining >= 32 && s.remaining >= 32:` into 2 direct `cmp/jb`.
+            fn is_pure_loop_branch(ast: &AstArena, eid: ExprId) -> bool {
+                match ast.expr(eid).kind {
+                    ExprKind::Paren(inner) | ExprKind::Unary(UnOp::Not, inner) => {
+                        is_pure_loop_branch(ast, inner)
+                    }
+                    ExprKind::Binary(
+                        BinOp::And
+                        | BinOp::Or
+                        | BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor,
+                        l,
+                        r,
+                    ) => is_pure_loop_branch(ast, l) && is_pure_loop_branch(ast, r),
+                    ExprKind::Field(base, _) => is_pure_loop_branch(ast, base),
+                    ExprKind::Ident(_)
+                    | ExprKind::Int(..)
+                    | ExprKind::Float(..)
+                    | ExprKind::Bool(_) => true,
+                    _ => false,
                 }
             }
-            let exit_args = self.ir.push_args(&self.vals_buf[vm..]);
-            self.vals_buf.truncate(vm);
-            if self.cleanups.len() > cond_cleanup_depth {
+            let use_short_circuit = matches!(
+                self.ast.expr(cond_expr).kind,
+                ExprKind::Binary(BinOp::And | BinOp::Or, _, _) | ExprKind::Unary(UnOp::Not, _)
+            ) && is_pure_loop_branch(self.ast, cond_expr);
+            if use_short_circuit {
                 let cond_false_bb = self.ir.create_block(&[]);
-                self.ir.set_term(
-                    self.cur_bb,
-                    Term::BrIf {
-                        cond: cv,
-                        then_bb: body_bb,
-                        then_args: ArgRange::EMPTY,
-                        else_bb: cond_false_bb,
-                        else_args: ArgRange::EMPTY,
-                    },
-                );
+                let vm = self.vals_buf.len();
+                for i in mut_mark..mut_end {
+                    let lid = self.mutated_buf[i];
+                    self.vals_buf.push(self.local_vals[lid.0 as usize]);
+                    if self.is_cursor_local(lid) {
+                        self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+                    }
+                }
+                let exit_args = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                self.lower_cond_branch(cond_expr, body_bb, cond_false_bb);
                 self.cur_bb = cond_false_bb;
                 self.terminated = false;
                 self.ir.begin_block(cond_false_bb);
-                self.emit_cleanups_to(cond_cleanup_depth);
                 self.ir.set_term(
                     self.cur_bb,
                     Term::Br {
@@ -9155,16 +9177,52 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
             } else {
-                self.ir.set_term(
-                    self.cur_bb,
-                    Term::BrIf {
-                        cond: cv,
-                        then_bb: body_bb,
-                        then_args: ArgRange::EMPTY,
-                        else_bb: exit_bb,
-                        else_args: exit_args,
-                    },
-                );
+                let cv = self.lower_expr(cond_expr);
+                let vm = self.vals_buf.len();
+                for i in mut_mark..mut_end {
+                    let lid = self.mutated_buf[i];
+                    self.vals_buf.push(self.local_vals[lid.0 as usize]);
+                    if self.is_cursor_local(lid) {
+                        self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+                    }
+                }
+                let exit_args = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                if self.cleanups.len() > cond_cleanup_depth {
+                    let cond_false_bb = self.ir.create_block(&[]);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: cv,
+                            then_bb: body_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: cond_false_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = cond_false_bb;
+                    self.terminated = false;
+                    self.ir.begin_block(cond_false_bb);
+                    self.emit_cleanups_to(cond_cleanup_depth);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::Br {
+                            target: exit_bb,
+                            args: exit_args,
+                        },
+                    );
+                } else {
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: cv,
+                            then_bb: body_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: exit_bb,
+                            else_args: exit_args,
+                        },
+                    );
+                }
             }
         } else {
             self.ir.set_term(
@@ -13051,12 +13109,34 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 return self.ir.push_inst(self.cur_bb, ir_ty, op);
             }
         }
+        let f32_rt = if ir_ty == IrType::F32 {
+            match rt {
+                RuntimeFn::MathSin => Some(RuntimeFn::MathSinf),
+                RuntimeFn::MathCos => Some(RuntimeFn::MathCosf),
+                RuntimeFn::MathTan => Some(RuntimeFn::MathTanf),
+                RuntimeFn::MathAsin => Some(RuntimeFn::MathAsinf),
+                RuntimeFn::MathAcos => Some(RuntimeFn::MathAcosf),
+                RuntimeFn::MathAtan => Some(RuntimeFn::MathAtanf),
+                RuntimeFn::MathAtan2 => Some(RuntimeFn::MathAtan2f),
+                RuntimeFn::MathPow => Some(RuntimeFn::MathPowf),
+                RuntimeFn::MathExp => Some(RuntimeFn::MathExpf),
+                RuntimeFn::MathLog => Some(RuntimeFn::MathLogf),
+                RuntimeFn::MathLog10 => Some(RuntimeFn::MathLog10f),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (call_rt, arg_ir, arg_ty) = match f32_rt {
+            Some(rt32) => (rt32, IrType::F32, TypeId::F32),
+            None => (rt, IrType::F64, TypeId::F64),
+        };
         let mut arg_vals = [ValueId::NONE; 8];
         let mut n_args = 0usize;
         if let Some(recv) = receiver {
             let rv = self.lower_expr(recv);
-            let rv = if self.ir.val_ty(rv) != IrType::F64 {
-                self.cast_value(rv, self.typed.expr_types[recv.0 as usize], TypeId::F64)
+            let rv = if self.ir.val_ty(rv) != arg_ir {
+                self.cast_value(rv, self.typed.expr_types[recv.0 as usize], arg_ty)
             } else {
                 rv
             };
@@ -13065,8 +13145,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
         for a in call_args {
             let v = self.lower_expr(a.expr);
-            let v = if self.ir.val_ty(v) != IrType::F64 {
-                self.cast_value(v, self.typed.expr_types[a.expr.0 as usize], TypeId::F64)
+            let v = if self.ir.val_ty(v) != arg_ir {
+                self.cast_value(v, self.typed.expr_types[a.expr.0 as usize], arg_ty)
             } else {
                 v
             };
@@ -13074,7 +13154,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             n_args += 1;
         }
         let r = self.ir.push_args(&arg_vals[..n_args]);
-        if ir_ty == IrType::F32 {
+        if f32_rt.is_some() {
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::F32,
+                Op::CallRuntime { func: call_rt, args: r },
+            )
+        } else if ir_ty == IrType::F32 {
             let v64 = self.ir.push_inst(
                 self.cur_bb,
                 IrType::F64,
@@ -17497,7 +17583,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             Op::Memcpy {
                                 dst: dst_p,
                                 src: v,
-                                size: self.index.type_meta(pt).size,
+                                size: self.tmeta(pt).size,
                             },
                         );
                     }
@@ -17836,31 +17922,39 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     _ => call_args[0].expr,
                 };
                 let xv = self.lower_expr(x_expr);
-                let x64 = self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64);
                 let elem_ty = match &self.tmeta(ty).kind {
                     TypeKind::Tuple(elems) if !elems.is_empty() => elems[0],
                     _ => TypeId::F64,
                 };
-                let r1 = self.ir.push_args(&[x64]);
-                let s64 = self.ir.push_inst(
+                let (x_arg, arg_ir, sin_rt, cos_rt) = if elem_ty == TypeId::F32 {
+                    (
+                        self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F32),
+                        IrType::F32,
+                        RuntimeFn::MathSinf,
+                        RuntimeFn::MathCosf,
+                    )
+                } else {
+                    (
+                        self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64),
+                        IrType::F64,
+                        RuntimeFn::MathSin,
+                        RuntimeFn::MathCos,
+                    )
+                };
+                let r1 = self.ir.push_args(&[x_arg]);
+                let s_raw = self.ir.push_inst(
                     self.cur_bb,
-                    IrType::F64,
-                    Op::CallRuntime {
-                        func: RuntimeFn::MathSin,
-                        args: r1,
-                    },
+                    arg_ir,
+                    Op::CallRuntime { func: sin_rt, args: r1 },
                 );
-                let r2 = self.ir.push_args(&[x64]);
-                let c64 = self.ir.push_inst(
+                let r2 = self.ir.push_args(&[x_arg]);
+                let c_raw = self.ir.push_inst(
                     self.cur_bb,
-                    IrType::F64,
-                    Op::CallRuntime {
-                        func: RuntimeFn::MathCos,
-                        args: r2,
-                    },
+                    arg_ir,
+                    Op::CallRuntime { func: cos_rt, args: r2 },
                 );
-                let sv = self.coerce_value(s64, elem_ty);
-                let cv = self.coerce_value(c64, elem_ty);
+                let sv = self.coerce_value(s_raw, elem_ty);
+                let cv = self.coerce_value(c_raw, elem_ty);
                 let esz = self.tmeta(elem_ty).size.max(4);
                 let sp = self.dest_or_slot(dest, ty, esz * 2, esz);
                 self.ir.push_inst(
@@ -20153,6 +20247,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: out_res, offset: 0, val: err_tag });
                 out_res
             }
+            ResolvedCall::ComIid { target_vtable } => {
+                let iid_bytes = match &self.tmeta(target_vtable).kind {
+                    TypeKind::Vtable(vm) => vm.iid_bytes.unwrap_or([0u8; 16]),
+                    _ => [0u8; 16],
+                };
+                let did = self.intern_rodata(&iid_bytes);
+                let src = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(did));
+                if let Some((dptr, _)) = dest {
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: dptr, src, size: 16 });
+                    dptr
+                } else {
+                    src
+                }
+            }
             ResolvedCall::ComQuery { src, target_vtable } => {
                 // Invoke slot 0 (`query_interface(src, &iid, &out_obj)`) on COM object.
                 let src_ptr = self.lower_expr(src);
@@ -21699,7 +21807,49 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.ir.begin_block(exit_bb);
                 match op {
                     crate::sema::CStrOp::Len => n,
-                    crate::sema::CStrOp::AsStr => self.emit_slice_header(p, n),
+                    crate::sema::CStrOp::AsStr | crate::sema::CStrOp::AsBytes => {
+                        self.emit_slice_header(p, n)
+                    }
+                }
+            }
+            ResolvedCall::WStrMethod { recv, op } => {
+                let p = self.lower_expr(recv);
+                let hdr = self.ir.create_block(&[IrType::I64]);
+                let body_bb = self.ir.create_block(&[]);
+                let exit_bb = self.ir.create_block(&[]);
+                let z = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                let a0 = self.ir.push_args(&[z]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: a0 });
+                self.cur_bb = hdr;
+                self.ir.begin_block(hdr);
+                let n = self.ir.block_param(hdr, 0);
+                let one_sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                let byte_off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Shl(n, one_sh));
+                let wp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(p, byte_off));
+                let ch = self.ir.push_inst(self.cur_bb, IrType::I16, Op::Load { ptr: wp, offset: 0 });
+                let zw = self.ir.push_inst(self.cur_bb, IrType::I16, Op::ConstInt(0));
+                let nz = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, ch, zw));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: nz,
+                        then_bb: body_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: exit_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = body_bb;
+                self.ir.begin_block(body_bb);
+                let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                let n1 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(n, one));
+                let ba = self.ir.push_args(&[n1]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+                self.cur_bb = exit_bb;
+                self.ir.begin_block(exit_bb);
+                match op {
+                    crate::sema::WStrOp::Len => n,
+                    crate::sema::WStrOp::AsSlice => self.emit_slice_header(p, n),
                 }
             }
             ResolvedCall::MemSwap { a, b, elem_ty } => {
@@ -23869,7 +24019,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 Op::Memcpy {
                     dst,
                     src: v,
-                    size: self.index.type_meta(payload_ty).size,
+                    size: self.tmeta(payload_ty).size,
                 },
             );
         }
@@ -23973,7 +24123,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         Op::Memcpy {
                             dst: dst_p,
                             src: ov_v,
-                            size: self.index.type_meta(err_ty).size,
+                            size: self.tmeta(err_ty).size,
                         },
                     );
                 }
@@ -24002,7 +24152,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
                 if let TypeKind::Result(_, err_ty) = meta.kind {
-                    let err_size = self.index.type_meta(err_ty).size;
+                    let err_size = self.tmeta(err_ty).size;
                     if err_size > 0 {
                         let src_off = align_up(1, meta.align) as i64;
                         let dst_off = align_up(1, ret_meta.align) as i64;
