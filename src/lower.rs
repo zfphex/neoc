@@ -14124,11 +14124,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_objc_ensure_subclass(&mut self, cls_ty: TypeId) -> ValueId {
-        let cls_name = self.index.interner.resolve(self.index.types[cls_ty.0 as usize].name).to_string();
+        let cls_name = self.index.objc_class_name(cls_ty);
         let (super_name, ivar_ty) = if let TypeKind::ObjcClass(om) = &self.index.types[cls_ty.0 as usize].kind {
             let sname = om
                 .super_cls
-                .map(|st| self.index.interner.resolve(self.index.types[st.0 as usize].name).to_string())
+                .map(|st| self.index.objc_class_name(st))
                 .unwrap_or_else(|| "NSObject".to_string());
             (sname, om.ivar_ty)
         } else {
@@ -14622,7 +14622,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         ty: TypeId,
         dest: Option<(ValueId, TypeId)>,
     ) -> ValueId {
-        let sname = self.index.interner.resolve(self.index.types[super_cls.0 as usize].name).to_string();
+        let sname = self.index.objc_class_name(super_cls);
         let sdid = self.intern_cstr_data(&sname);
         let sup_cls_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ObjcClassRef(sdid));
         let self_obj = self.lower_expr(call_args[1].expr);
@@ -20153,7 +20153,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let r = self.ir.push_args(&abi_args);
                         let raw_ret = self.ir.push_inst(self.cur_bb, raw_ret_ir, Op::CallIndirect { callee: fn_ptr, args: r, call_conv: CallConv::ExternC });
                         let val = self.lower_extern_return_lift(sig.ret_ty, raw_ret, raw_ret_ir, &out_slots, inner_ty, Some((pay_ptr, inner_ty)));
-                        if !matches!(self.tmeta(sig.ret_ty).kind, TypeKind::Result(_, _) | TypeKind::Option(_)) {
+                        let lifted_wrote_dest = match self.tmeta(sig.ret_ty).kind {
+                            TypeKind::Result(_, _) => true,
+                            TypeKind::Option(_) => !self.is_option_niche(inner_ty),
+                            _ => false,
+                        };
+                        if !lifted_wrote_dest {
                             if self.typed.is_scalar_ir(self.index, inner_ty) {
                                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: pay_ptr, offset: 0, val });
                             } else {
@@ -20439,7 +20444,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ResolvedCall::ObjcIvar { cls_ty, recv, .. } => {
                 let obj = self.lower_expr(recv);
-                let cname = self.index.interner.resolve(self.index.types[cls_ty.0 as usize].name).to_string();
+                let cname = self.index.objc_class_name(cls_ty);
                 let hv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(fnv1a_str(&cname) as i64));
                 let cptr = self.intern_cstr_rodata(&cname);
                 let r = self.ir.push_args(&[obj, hv, cptr]);

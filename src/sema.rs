@@ -285,6 +285,7 @@ pub struct ObjcMethodMeta {
 pub struct ObjcMeta {
     pub super_cls: Option<TypeId>,
     pub ivar_ty: Option<TypeId>,
+    pub cname: Option<String>,
     pub link_libs: Vec<LinkSpec>,
     pub methods: Vec<ObjcMethodMeta>,
     pub os_mask: u8,
@@ -755,6 +756,17 @@ const TAG_BUILTIN_CALL: u8 = 1 << 0;
 const TAG_BUILTIN_NS: u8 = 1 << 1;
 
 impl ProgramIndex {
+    #[inline]
+    pub fn objc_class_name(&self, tid: TypeId) -> String {
+        let tm = &self.types[tid.0 as usize];
+        if let TypeKind::ObjcClass(om) = &tm.kind
+            && let Some(ref c) = om.cname
+        {
+            return c.clone();
+        }
+        self.interner.resolve(tm.name).to_string()
+    }
+
     #[inline]
     pub fn fn_preconds(&self, sig: &FnSig) -> &[ValueContract] {
         let s = sig.preconds_start as usize;
@@ -2781,6 +2793,7 @@ impl ProgramIndex {
                     }
                     let os_mask = parse_os_mask(&ob.attrs, &self.interner, diags);
                     let link_libs = parse_link_attrs(&ob.attrs, &self.interner);
+                    let cname = find_attr_str(&ob.attrs, &self.interner, "cname");
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(ob.span.file);
                     self.types.push(TypeMeta {
@@ -2791,6 +2804,7 @@ impl ProgramIndex {
                         kind: TypeKind::ObjcClass(ObjcMeta {
                             super_cls: None,
                             ivar_ty: None,
+                            cname,
                             link_libs,
                             methods: Vec::new(),
                             os_mask,

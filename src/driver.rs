@@ -3805,7 +3805,7 @@ fn populate_link_metadata(
                     .iter()
                     .any(|&fid| index.fns[fid.0 as usize].objc_owner == Some(tid));
             if !is_subclass {
-                let cname = index.interner.resolve(tm.name).to_string();
+                let cname = index.objc_class_name(tid);
                 if !linked.objc_classes.iter().any(|(c, _)| c == &cname) {
                     linked
                         .objc_classes
